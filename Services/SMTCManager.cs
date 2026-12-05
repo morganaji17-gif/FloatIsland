@@ -196,16 +196,28 @@ public sealed class SMTCManager : IDisposable
         }
     }
 
-    /// <summary>Extracts a Spotify ID only when SMTC's source app identifier actually contains a
-    /// canonical track URI. The standard media-properties contract has no track ID field, so
-    /// title/artist matching remains the normal fallback.</summary>
+    /// <summary>The whole media-properties surface Windows exposes: Title, Subtitle, Artist,
+    /// AlbumArtist, AlbumTitle, TrackNumber, AlbumTrackCount, Genres, PlaybackType, Thumbnail.
+    /// There is no track-ID field in it - so an ID can only come from somewhere that publishes
+    /// the URI itself. Two places can: the session's source-app identifier, and a player that
+    /// writes the link into its title or subtitle. Everything else stays title/artist matching,
+    /// which is why that path is the normal one and not the exception.</summary>
     internal static string? SpotifyTrackId(GlobalSystemMediaTransportControlsSessionMediaProperties? props,
                                            string? sourceAppId = null)
     {
-        _ = props; // Kept in the signature for a direct, testable SMTC extraction boundary.
-        if (string.IsNullOrWhiteSpace(sourceAppId)) return null;
-        var m = System.Text.RegularExpressions.Regex.Match(sourceAppId,
-            @"(?:spotify:track:|open\.spotify\.com/track/)([A-Za-z0-9]{22})",
+        foreach (var field in new[] { sourceAppId, props?.Title, props?.Subtitle })
+            if (MatchSpotifyId(field) is { } id) return id;
+        return null;
+    }
+
+    /// <summary>A 22-character base-62 ID behind an explicit Spotify track URI. The URI form is
+    /// required - a bare 22-character token carries nothing that says it is a Spotify track, and
+    /// the negative lookahead keeps a longer run from being truncated into a plausible ID.</summary>
+    internal static string? MatchSpotifyId(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(value,
+            @"(?:spotify:track:|open\.spotify\.com/track/)([A-Za-z0-9]{22})(?![A-Za-z0-9])",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         return m.Success ? m.Groups[1].Value : null;
     }

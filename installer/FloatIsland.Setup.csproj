@@ -30,7 +30,7 @@
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <AssemblyName>FloatIsland.Setup</AssemblyName>
     <RootNamespace>FloatIsland.Setup</RootNamespace>
-    <Version>2.2.11</Version>
+    <Version>2.2.12</Version>
     <Product>Float Island Setup</Product>
     <Authors>Float Island contributors</Authors>
     <Description>Installer for Float Island, the dynamic-island overlay for Spotify on Windows 11.</Description>

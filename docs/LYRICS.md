@@ -173,7 +173,7 @@ a clip. `--skia-bench` times the word path, not the fallback.
 |---|---|---|
 | **1** | **Clock discipline.** Add Spicy's low-pass (`500 ms` resync threshold, `300 ms` time constant) around `LivePosition()`. | Our clock already only re-stamps on SMTC events, but SMTC *can* report a stale position after a seek. A low-pass kills the resulting one-frame snap. |
 | **2** | **Syllable motion.** Hold the last syllable of a word a beat longer than its length suggests, and ease the word span so long words are not filled linearly. | Removes the one thing the estimate obviously gets wrong: a held note at the end of a word. |
-| **3** | **TTML matched catalog.** Wired in 2.2.11: AMLL index lookup, a one-week local cache and matching-sheet fetch. | Word starts, word ends and line ends are real; held notes stay held. |
+| **3** | **TTML matched catalog.** Wired in 2.2.11: AMLL index lookup, a one-week local cache and matching-sheet fetch. Lookup is Spotify-ID-first when an ID is on the wire (2.2.12); the namespace-reset paragraph bug that dropped every real sheet is fixed there too. | Word starts, word ends and line ends are real; held notes stay held. |
 
 ---
 
@@ -184,12 +184,17 @@ format states the word's own end or the line's end. TTML does: each lyric
 `<p>` carries its line `begin`/`end`, and each timed `<span>` carries the word's
 `begin`/`end`. The live tiers are now:
 
-1. **TTML** — `AmllTtmlProvider` resolves title + artist against the AMLL
-   community database, caches the ~1.7 MB index locally for a week, then fetches
-   one matching sheet. `TtmlParser` uses timed spans and their stated ends;
-   elapsed time is frozen at the end of a held word, not guessed from the next
-   word's start. The actual line end also ends the sweep and gives the interlude
-   the remainder. Local `.ttml` files beat `.lrc` for a matching track.
+1. **TTML** — `AmllTtmlProvider` resolves a track against the AMLL community
+   database, caches the ~1.7 MB metadata index and a Spotify-ID index locally
+   for a week, then fetches one matching sheet. Lookup is ID-first when a
+   canonical `spotify:track:` URI is available (from the SMTC source identifier,
+   or a media title/subtitle that carries the link), and falls back to
+   conservative title + artist matching. `TtmlParser` matches lyric `<p>`
+   paragraphs by local name, because AMLL resets the default TTML namespace with
+   `<div xmlns="">` around the body; it uses the timed spans and their stated
+   ends, so elapsed time is frozen at the end of a held word, not guessed from
+   the next word's start. The actual line end also ends the sweep and gives the
+   interlude the remainder. Local `.ttml` files beat `.lrc` for a matching track.
 2. **Enhanced LRC** — `[00:12.00]<00:12.00>Hello <00:12.60>world`. Exact word
    starts; word ends are the next start, and the line end is estimated.
 3. **Plain LRC** — character-weighted word starts across the estimated line

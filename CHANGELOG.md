@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.12
+
+- **Fixed: a real AMLL sheet parsed as zero lines.** The AMLL format declares the default TTML namespace on `<tt>` and then *resets* it with `<div xmlns="">` around the body, so every lyric `<p>` arrives in the empty namespace while the parser looked only in the TTML namespace. The ID-first lookup was resolving the sheet, fetching it, and then dropping all 49 lines. Paragraphs are now matched by local name across both spellings, so a real sheet yields its full set: word starts, word ends and line ends, all the source's own.
+- **Fixed: English sheets rendered with every word glued together.** Those sheets separate words with a real whitespace text node between spans (`</span> <span>`), which the XML parser was discarding. Whitespace nodes are now preserved and folded onto the preceding word, so a line reads `It's a.m. again` instead of `It'sa.m.again`. CJK sheets carry no such separators and are unchanged.
+- **Wider Spotify ID read.** The ID matcher now also scans the media Title and Subtitle, not just the session's source-app identifier — a player that writes the track link into its own metadata is read too. The `spotify:track:` / `open.spotify.com/track/` URI form is still required, and a negative lookahead rejects 21-character and over-length runs instead of truncating a longer token into a plausible ID.
+- **Diagnostics:** new `--ttml-probe <path>` parses one local sheet offline, exactly as the provider does. `--smtc-probe` now dumps the whole media-properties surface per session with the derived Spotify ID and states the no-ID-field boundary. `--lyrics-probe` accepts an optional 5th field as a Spotify ID and reports the AMLL TTML section (kind, lines, word-timed, stated line ends). `--selftest` covers the matcher boundary — URI form, web link, trailing slash, 21-char and over-length rejection, missing prefix — and the namespace-reset paragraph parse.
+
 ## 2.2.11
 
 - **Actual TTML karaoke timing.** Auto lookup now checks the AMLL community TTML database by Spotify ID first when available, then falls back to conservative title/artist matching. The catalog is cached for up to a week and one matching TTML sheet is fetched on demand. Local `.ttml` files beat `.lrc` files. Word start/end and line-end timestamps are preserved; translations, romanisation and backing-vocal spans are excluded from the lead sweep.

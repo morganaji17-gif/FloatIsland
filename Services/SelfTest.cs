@@ -116,6 +116,21 @@ internal static class SelfTest
            "7ajpbW6tBpqUI9foCtwlLw", "spotify ID: canonical URI extraction");
         Eq(SMTCManager.SpotifyTrackId(null, "spotify:episode:7ajpbW6tBpqUI9foCtwlLw"), null,
            "spotify ID: episode is not used as a track ID");
+        // A WinRT media-properties object cannot be built off-session, and Title/Subtitle go
+        // through this same matcher, so the boundary is tested where it is pure.
+        Eq(SMTCManager.MatchSpotifyId("Song Title"), null, "spotify ID: a plain title yields nothing");
+        Eq(SMTCManager.MatchSpotifyId("spotify:track:7ajpbW6tBpqUI9foCtwlLw"),
+           "7ajpbW6tBpqUI9foCtwlLw", "spotify ID: URI form");
+        Eq(SMTCManager.MatchSpotifyId("open.spotify.com/track/7ajpbW6tBpqUI9foCtwlLw?si=abc"),
+           "7ajpbW6tBpqUI9foCtwlLw", "spotify ID: web link with query string");
+        Eq(SMTCManager.MatchSpotifyId("https://open.spotify.com/track/7ajpbW6tBpqUI9foCtwlLw/"),
+           "7ajpbW6tBpqUI9foCtwlLw", "spotify ID: trailing slash after the id");
+        Eq(SMTCManager.MatchSpotifyId("spotify:track:7ajpbW6tBpqUI9foCtwl"), null,
+           "spotify ID: 21 characters is not an id");
+        Eq(SMTCManager.MatchSpotifyId("spotify:track:7ajpbW6tBpqUI9foCtwlLwXYZ"), null,
+           "spotify ID: an over-length run is not truncated into an id");
+        Eq(SMTCManager.MatchSpotifyId("track/7ajpbW6tBpqUI9foCtwlLw"), null,
+           "spotify ID: the URI prefix is required");
 
         // ---- TTML clock time and XML parse ----------------------------------
         Eq(TtmlParser.ParseTime("00:03.669"), TimeSpan.FromMilliseconds(3669), "ttml time: mm:ss.fff");
@@ -148,6 +163,42 @@ internal static class SelfTest
         Eq(Math.Round((double)heldSpans[0].To, 2), 0.25, "ttml spans: use its stated end, not the next start");
         var invalidTtml = TtmlParser.Parse("<tt><body><p begin='bad'>ignored</p></body></tt>");
         Eq(invalidTtml.Count, 0, "ttml: missing time is skipped");
+
+        // The real AMLL sheets declare the default namespace on <tt> and then reset it with
+        // <div xmlns=""> around the body. Both spellings must yield the same lines.
+        const string amllStyle = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"
+                xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:amll="http://www.example.com/ns/amll">
+              <head><metadata xmlns=""><amll:meta key="spotifyId" value="7ajpbW6tBpqUI9foCtwlLw"/></metadata></head>
+              <body dur="00:10.000"><div xmlns="" begin="00:00.500" end="00:10.000">
+                <p begin="00:00.500" end="00:02.500" ttm:agent="v1" itunes:key="L1">
+                  <span begin="00:00.500" end="00:01.000">Hello </span><span begin="00:01.000" end="00:02.000">world</span>
+                  <span ttm:role="x-translation" xml:lang="en">do not show</span>
+                </p>
+              </div></body>
+            </tt>
+            """;
+        var amllLines = TtmlParser.Parse(amllStyle);
+        Eq(amllLines.Count, 1, "ttml: <div xmlns=\"\"> reset still yields the paragraph");
+        Eq(amllLines[0].Text, "Hello world", "ttml: reset-format text matches the namespaced form");
+        Eq(amllLines[0].Words?.Count, 2, "ttml: reset-format keeps timed words");
+        Eq(amllLines[0].End, TimeSpan.FromMilliseconds(2500), "ttml: reset-format keeps the stated end");
+
+        // English AMLL sheets separate words with a real text node between spans. Those
+        // whitespace-only nodes must survive the XML parse, or every word glues together.
+        const string spacedStyle = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div xmlns="">
+                <p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.500">It's</span> <span begin="00:01.500" end="00:02.500">a.m.</span> <span begin="00:02.500" end="00:03.000">again</span></p>
+              </div></body>
+            </tt>
+            """;
+        var spacedLines = TtmlParser.Parse(spacedStyle);
+        Eq(spacedLines.Count, 1, "ttml: inter-span spacing yields the line");
+        Eq(spacedLines[0].Text, "It's a.m. again", "ttml: inter-span whitespace is preserved between words");
+        Eq(spacedLines[0].Words?.Count, 3, "ttml: spaced words stay distinct");
+        Eq(spacedLines[0].Words![0].Text, "It's ", "ttml: separator folds onto the preceding word");
+        Eq(spacedLines[0].Words![^1].Text, "again", "ttml: the final word is trimmed at the end");
 
         // ---- the line window (end estimate, interlude remainder) -------------
         var ws = TimeSpan.FromSeconds(10);

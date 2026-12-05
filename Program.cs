@@ -141,6 +141,8 @@ internal static class Program
                 args.Length >= 3 && int.TryParse(args[2], out var d) ? d : 6),
         "--lyrics-probe" =>
             () => Diagnostics.LyricsProbe(args.Length >= 2 ? args[1] : "all"),
+        "--ttml-probe" when args.Length >= 2 =>
+            () => Diagnostics.TtmlProbe(args[1]),
         _ => null,
     };
 }

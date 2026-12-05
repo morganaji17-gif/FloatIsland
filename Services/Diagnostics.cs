@@ -133,8 +133,24 @@ internal static class Diagnostics
             var pb = s.GetPlaybackInfo();
             bool claimed = TrackInfo.IsSpotifyApp(id);
             Log.Info($"{P}   id='{id}' claimed={claimed} status={pb?.PlaybackStatus}");
+            try
+            {
+                // The full media-properties surface, field by field: this is what settles whether
+                // an ID is available at all. Title/Subtitle are worth printing because a player
+                // that publishes a track link puts it there.
+                var mp = s.TryGetMediaPropertiesAsync().AsTask().GetAwaiter().GetResult();
+                Log.Info($"{P}     title='{Trunc(mp?.Title)}' subtitle='{Trunc(mp?.Subtitle)}' " +
+                         $"artist='{Trunc(mp?.Artist)}' albumArtist='{Trunc(mp?.AlbumArtist)}' " +
+                         $"album='{Trunc(mp?.AlbumTitle)}' track={mp?.TrackNumber}/{mp?.AlbumTrackCount} " +
+                         $"genres={mp?.Genres?.Count ?? 0} type={mp?.PlaybackType} thumb={mp?.Thumbnail != null}");
+                var trackId = SMTCManager.SpotifyTrackId(mp, s.SourceAppUserModelId);
+                Log.Info($"{P}     spotifyId={trackId ?? "<none: title/artist matching is the path>"}");
+            }
+            catch (Exception ex) { Log.Debug($"{P}   props: {ex.Message}"); }
             if (claimed) spotify ??= s;
         }
+        Log.Info($"{P} smtc-probe note: the media-properties contract has no track-ID field, so a " +
+                 "spotifyId above can only come from a source that publishes a canonical track URI");
         if (spotify == null) { Log.Info($"{P} no Spotify session"); return; }
 
         try
@@ -228,6 +244,7 @@ internal static class Diagnostics
     public static void LyricsProbe(string mode)
     {
         string? title = null, artist = null, album = null;
+        string? sourceId = null;
         TimeSpan pos = TimeSpan.Zero, dur = TimeSpan.Zero;
 
         if (mode.Contains('|'))
@@ -242,8 +259,11 @@ internal static class Diagnostics
             if (bits.Length > 3 && double.TryParse(bits[3], NumberStyles.Float,
                     CultureInfo.InvariantCulture, out var manualDur) && manualDur > 0)
                 dur = TimeSpan.FromSeconds(manualDur);
+            // Optional 5th field: a Spotify track ID, to exercise the ID-first AMLL lookup
+            // without needing a player that publishes a track URI.
+            if (bits.Length > 4) sourceId = bits[4].Trim();
             mode = "all";
-            Log.Info($"{P} lyrics manual query title='{title}' artist='{artist}' dur={dur}");
+            Log.Info($"{P} lyrics manual query title='{title}' artist='{artist}' dur={dur} id='{sourceId}'");
         }
         else
         {
@@ -251,18 +271,37 @@ internal static class Diagnostics
             if (s == null) { Log.Info($"{P} lyrics no Spotify session"); return; }
             var p = s.TryGetMediaPropertiesAsync().AsTask().GetAwaiter().GetResult();
             title = p?.Title; artist = p?.Artist; album = p?.AlbumTitle;
+            sourceId = SMTCManager.SpotifyTrackId(p, s.SourceAppUserModelId);
             var tl = s.GetTimelineProperties();
             pos = tl?.Position ?? TimeSpan.Zero;
             dur = (tl?.EndTime - tl?.StartTime) ?? TimeSpan.Zero;
         }
 
-        Log.Info($"{P} lyrics track='{title}' artist='{artist}' album='{album}' pos={pos} dur={dur}");
+        Log.Info($"{P} lyrics track='{title}' artist='{artist}' album='{album}' pos={pos} dur={dur} " +
+                 $"spotifyId='{sourceId}' lookup={(string.IsNullOrEmpty(sourceId) ? "title/artist" : "id-first")}");
 
         using var svc = new LyricsService();
-        var q = new LyricsQuery(title, artist, album, dur);
+        var q = new LyricsQuery(title, artist, album, dur, sourceId);
+
+        // ---- provider: AMLL TTML (exact word timing; ID-first when an ID is on the wire)
+        var sw = Stopwatch.StartNew();
+        var ttml = svc.GetAsync(q, new AppSettings { LyricsSource = LyricsSource.Ttml },
+                                 CancellationToken.None).GetAwaiter().GetResult();
+        sw.Stop();
+        int wordTimed = ttml.Lines?.Count(l => l.Words is { Count: > 0 }) ?? 0;
+        int lineEnds = ttml.Lines?.Count(l => l.End != null) ?? 0;
+        Log.Info($"{P} lyrics TTML kind={ttml.Kind} lines={ttml.Lines?.Count ?? 0} " +
+                 $"wordTimed={wordTimed} statedLineEnds={lineEnds} ms={sw.ElapsedMilliseconds}");
+        if (ttml.Lines is { Count: > 0 } tt)
+        {
+            Log.Info($"{P} lyrics TTML first=[{tt[0].Time}] end={tt[0].End} '{Trunc(tt[0].Text)}' " +
+                     $"words={tt[0].Words?.Count ?? 0}");
+            Log.Info($"{P} lyrics TTML last =[{tt[^1].Time}] end={tt[^1].End} '{Trunc(tt[^1].Text)}' " +
+                     $"(stated ends == word timing, never estimated)");
+        }
 
         // ---- provider: LRCLIB
-        var sw = Stopwatch.StartNew();
+        sw.Restart();
         var lrclib = svc.GetAsync(q, new AppSettings { LyricsSource = LyricsSource.Lrclib },
                                   CancellationToken.None).GetAwaiter().GetResult();
         sw.Stop();
@@ -329,5 +368,33 @@ internal static class Diagnostics
         if (string.IsNullOrWhiteSpace(s)) return "unknown";
         var chars = s.Where(c => char.IsLetterOrDigit(c) || c == ' ').ToArray();
         return new string(chars).Trim().Replace("  ", " ");
+    }
+
+    /// <summary>Parses one local TTML sheet exactly as the provider does, so a real AMLL file can
+    /// be checked without a live Spotify session or a network round trip.</summary>
+    public static void TtmlProbe(string path)
+    {
+        if (!File.Exists(path)) { Log.Info($"{P} ttml-probe missing file '{path}'"); return; }
+
+        string xml;
+        try { xml = File.ReadAllText(path); }
+        catch (Exception ex) { Log.Info($"{P} ttml-probe read {ex.Message}"); return; }
+
+        Log.Info($"{P} ttml-probe '{path}' bytes={xml.Length}");
+        var lines = TtmlParser.Parse(xml);
+        int wordTimed = lines.Count(l => l.Words is { Count: > 0 });
+        int lineEnds = lines.Count(l => l.End != null);
+        int wordsTotal = lines.Sum(l => l.Words?.Count ?? 0);
+        Log.Info($"{P} ttml-probe lines={lines.Count} wordTimed={wordTimed} statedLineEnds={lineEnds} " +
+                 $"words={wordsTotal}");
+        if (lines.Count == 0) { Log.Info($"{P} ttml-probe parse produced no lines"); return; }
+
+        bool monotonic = true;
+        for (int i = 1; i < lines.Count; i++) if (lines[i].Time < lines[i - 1].Time) monotonic = false;
+        Log.Info($"{P} ttml-probe first=[{lines[0].Time}] end={lines[0].End} '{Trunc(lines[0].Text)}' " +
+                 $"words={lines[0].Words?.Count ?? 0}");
+        Log.Info($"{P} ttml-probe last =[{lines[^1].Time}] end={lines[^1].End} '{Trunc(lines[^1].Text)}' " +
+                 $"words={lines[^1].Words?.Count ?? 0}");
+        Log.Info($"{P} ttml-probe monotonic={monotonic} (stated ends are the source's own, never estimated)");
     }
 }

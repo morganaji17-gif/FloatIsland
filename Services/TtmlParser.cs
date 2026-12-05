@@ -15,11 +15,27 @@ namespace FloatIsland.Services;
 /// translation/romanisation of the line, and <c>x-bg</c> wraps backing vocals that overlap the
 /// lead. All three are skipped - the first two are not lyrics, and the third would interleave
 /// two voices inside one line's sweep.
+///
+/// Two things about the real repository sheets shape the parse. The default TTML namespace is
+/// declared on <c>&lt;tt&gt;</c> and then reset with <c>&lt;div xmlns=""&gt;</c> around the body,
+/// so a lyric <c>&lt;p&gt;</c> can be in the TTML namespace or in none at all; paragraphs are
+/// matched by local name to survive both. And an English sheet separates words with a real text
+/// node between spans (<c>&lt;/span&gt; &lt;span&gt;</c>), so whitespace nodes are preserved and
+/// folded onto the preceding word rather than dropped.
 /// </summary>
 internal static class TtmlParser
 {
     private static readonly XNamespace Tt = "http://www.w3.org/ns/ttml";
     private static readonly XNamespace Ttm = "http://www.w3.org/ns/ttml#metadata";
+
+    /// <summary>Every paragraph in the sheet. The AMLL format declares the default TTML namespace
+    /// on <c>&lt;tt&gt;</c> but then resets it with <c>&lt;div xmlns=""&gt;</c> around the body, so
+    /// the very same <c>&lt;p&gt;</c> arrives in the TTML namespace or in no namespace at all
+    /// depending on where the resets land. Matching by local name across both keeps a whole sheet
+    /// from being dropped on a namespace technicality.</summary>
+    private static IEnumerable<XElement> Paragraphs(XDocument doc) =>
+        doc.Descendants().Where(e => e.Name.LocalName == "p" &&
+            (e.Name.Namespace == Tt || e.Name.Namespace == XNamespace.None));
 
     private static readonly HashSet<string> SkippedRoles =
         new(StringComparer.OrdinalIgnoreCase) { "x-translation", "x-roman", "x-bg" };
@@ -30,10 +46,13 @@ internal static class TtmlParser
         if (string.IsNullOrWhiteSpace(ttml)) return lines;
 
         XDocument doc;
-        try { doc = XDocument.Parse(ttml, LoadOptions.None); }
+        // PreserveWhitespace matters: an English AMLL sheet separates words with a real text node
+        // between spans ("</span> <span>"), and dropping whitespace-only nodes would glue every
+        // word together. CJK sheets have no separators, so this changes nothing for them.
+        try { doc = XDocument.Parse(ttml, LoadOptions.PreserveWhitespace); }
         catch (Exception ex) { Log.Debug($"TTML parse: {ex.Message}"); return lines; }
 
-        foreach (var p in doc.Descendants(Tt + "p"))
+        foreach (var p in Paragraphs(doc))
         {
             var begin = TimeOf(p.Attribute("begin"));
             if (begin is not { } start) continue;
@@ -42,8 +61,16 @@ internal static class TtmlParser
             var words = new List<LrcWord>();
             if (HasTimedWord(p)) Collect(p, words);
             words.RemoveAll(w => w.Text.Trim().Length == 0);
+            // A folded separator can trail past the final span when the sheet is pretty-printed.
+            // The line's own leading/trailing space is not sung, so trim it off the ends while
+            // every inter-word separator stays exactly as the source wrote it.
+            if (words.Count > 0)
+            {
+                words[0] = words[0] with { Text = words[0].Text.TrimStart() };
+                words[^1] = words[^1] with { Text = words[^1].Text.TrimEnd() };
+            }
 
-            string text = words.Count > 0 ? string.Concat(words.Select(w => w.Text)).Trim() : StripRoles(p);
+            string text = words.Count > 0 ? string.Concat(words.Select(w => w.Text)) : StripRoles(p).Trim();
             if (text.Length == 0) continue;
 
             lines.Add(new LrcLine(start, text, words.Count > 0 ? words : null, end));
