@@ -1,5 +1,26 @@
 # Changelog
 
+## 2.2.8
+
+- **Fix: taking an update no longer resets your settings.** The installer now knows a fresh
+  install from an upgrade. A fresh install turns on autostart and the desktop shortcut as
+  before, but an upgrade leaves both exactly as you had them instead of silently re-enabling
+  what you turned off. `--startup` / `--desktop` are the explicit "turn it on" flags; omitting
+  both means "leave it as it is".
+- **Fix: the updater no longer installs a second copy.** *Update to vX* now hands the installer
+  the folder the app is already running from, so it upgrades in place. A portable (unzipped or
+  `install.ps1`) copy is not self-updated at all - it is told it is portable and sent to the
+  download page, instead of quietly installing a twin into `%LOCALAPPDATA%\Programs`.
+- **Fix: MSIX installs skip the self-updater.** A packaged app is updated by the App Installer,
+  so the update check is skipped and the *Check for updates* row is not shown there.
+- **Diagnostics:** unhandled exceptions now log the full exception (message **and** stack
+  trace), and unobserved task exceptions are logged too, instead of a single line with no
+  location. An access violation inside the runtime is native and still needs a WER dump.
+- **CI:** the installer is built and given a full install → upgrade → uninstall round-trip on
+  every push, not only when a tag is cut, so a broken setup cannot sit on `main`.
+- **Docs:** the code-signing section now covers Azure Trusted Signing and SignPath.io, with the
+  exact secret wiring for the release workflow.
+
 ## 2.2.7
 
 - Smaller download: `FloatIsland.Setup.exe` is **86 MB instead of 139 MB**. The single-file

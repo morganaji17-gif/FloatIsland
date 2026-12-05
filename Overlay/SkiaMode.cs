@@ -258,20 +258,29 @@ internal static class SkiaMode
 
     /// <summary>Built fresh on every right-click so the menu reflects live state (startup flag,
     /// a waiting update) instead of whatever was true when the icon was added.</summary>
-    private static IReadOnlyList<OverlayWindow.TrayItem> BuildTrayMenu() => new List<OverlayWindow.TrayItem>
+    private static IReadOnlyList<OverlayWindow.TrayItem> BuildTrayMenu()
     {
-        new("Show island"),
-        new("", Separator: true),
-        new("Music"),
-        new("Lyrics"),
-        new("Settings"),
-        new("", Separator: true),
-        new("Launch at startup", Checked: Startup.IsEnabled),
-        new(_pendingUpdate == null ? "Check for updates" : $"Update to {_pendingUpdate.Label}\u2026"),
-        new("", Separator: true),
-        new($"About Float Island {UpdateService.CurrentLabel}"),
-        new("Quit"),
-    };
+        var items = new List<OverlayWindow.TrayItem>
+        {
+            new("Show island"),
+            new("", Separator: true),
+            new("Music"),
+            new("Lyrics"),
+            new("Settings"),
+            new("", Separator: true),
+            new("Launch at startup", Checked: Startup.IsEnabled),
+        };
+
+        // An MSIX install is updated by the App Installer, not by this app downloading a setup
+        // binary, so the rows simply are not there.
+        if (!UpdateService.IsPackaged)
+            items.Add(new(_pendingUpdate == null ? "Check for updates" : $"Update to {_pendingUpdate.Label}\u2026"));
+
+        items.Add(new("", Separator: true));
+        items.Add(new($"About Float Island {UpdateService.CurrentLabel}"));
+        items.Add(new("Quit"));
+        return items;
+    }
 
     private static void OnTrayCommand(int index)
     {
@@ -318,6 +327,15 @@ internal static class SkiaMode
     /// <summary>Background release check. Silent on success unless the user asked for it.</summary>
     private static async Task CheckForUpdatesAsync(bool userInitiated)
     {
+        if (UpdateService.IsPackaged)
+        {
+            Log.Info("[update] skipped: this is an MSIX install, Windows updates it");
+            if (userInitiated)
+                _window.ShowBalloon("Float Island",
+                    "This is a packaged (MSIX) install - Windows keeps it up to date.");
+            return;
+        }
+
         if (_updateCheckRunning) return;
         _updateCheckRunning = true;
         try
@@ -340,7 +358,8 @@ internal static class SkiaMode
     }
 
     /// <summary>Downloads the setup asset and hands over to it. Falls back to the release page
-    /// when the release carries nothing the app can install by itself.</summary>
+    /// when the release carries nothing the app can install by itself, or when this copy is not
+    /// a registered install to upgrade in place.</summary>
     private static async Task InstallUpdateAsync()
     {
         var info = _pendingUpdate;
@@ -353,10 +372,25 @@ internal static class SkiaMode
             return;
         }
 
-        _window.ShowBalloon("Downloading update", $"Float Island {info.Label} \u2014 the app closes when the installer starts.");
-        if (await Updater.DownloadAndRunInstallerAsync(info))
+        // A portable copy has no install to upgrade. Handing it to Setup.exe with no target
+        // would install a second Float Island elsewhere and leave this one behind, so say so
+        // and point at the download instead.
+        string? target = UpdateService.InstalledDir();
+        if (target == null)
         {
-            Log.Info("[update] handing over to the installer");
+            Log.Info("[update] portable copy - not self-installing");
+            _window.ShowBalloon("Portable copy",
+                $"This copy runs from {UpdateService.RunningDir}. Opening the {info.Label} download " +
+                "page - unzip it over the same folder to update.");
+            UpdateService.OpenReleasePage(info.PageUrl);
+            return;
+        }
+
+        _window.ShowBalloon("Downloading update",
+            $"Float Island {info.Label} \u2014 the app closes, updates in place and restarts.");
+        if (await Updater.DownloadAndRunInstallerAsync(info, target))
+        {
+            Log.Info($"[update] handing over to the installer for '{target}'");
             _window.Close();     // the installer replaces the files this process is holding open
         }
         else

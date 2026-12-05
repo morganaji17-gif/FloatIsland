@@ -9,9 +9,13 @@ namespace FloatIsland.Setup;
 /// of it back.
 ///
 /// Scripted / silent use (nothing is asked, exit code 0 on success):
-///   FloatIsland.Setup.exe --silent [--dir &lt;path&gt;] [--no-startup] [--no-desktop]
-///                                  [--no-register] [--appid &lt;id&gt;] [--launch]
+///   FloatIsland.Setup.exe --silent [--dir &lt;path&gt;] [--startup | --no-startup]
+///                                  [--desktop | --no-desktop] [--no-register]
+///                                  [--appid &lt;id&gt;] [--launch]
 ///   FloatIsland.Setup.exe --uninstall [--silent] [--dir &lt;path&gt;] [--appid &lt;id&gt;]
+///
+/// Omitting --startup / --no-startup (and the --desktop pair) means "leave it as it is": a
+/// fresh install turns both on, while an upgrade keeps whatever the user already had.
 /// </summary>
 internal static class Program
 {
@@ -34,9 +38,12 @@ internal static class Program
         string dir = Value(args, "--dir") ?? Setup.DefaultDir;
         string appId = Value(args, "--appid") ?? Setup.AppId;
         bool register = !Has(args, "--no-register");
-        bool startup = !Has(args, "--no-startup");
-        bool desktop = !Has(args, "--no-desktop");
+        // null = "leave as it is". See Setup.Install: on an upgrade the null path preserves the
+        // user's current autostart / desktop-shortcut state instead of resetting it.
+        bool? startup = Has(args, "--startup") ? true : Has(args, "--no-startup") ? false : null;
+        bool? desktop = Has(args, "--desktop") ? true : Has(args, "--no-desktop") ? false : null;
         bool launch = Has(args, "--launch");
+        bool upgrade = Setup.IsRegistered(appId);
 
         try
         {
@@ -54,23 +61,37 @@ internal static class Program
 
             if (!silent)
             {
-                string options = startup ? "\n  \u2022 Start with Windows" : "";
-                options += desktop ? "\n  \u2022 Desktop shortcut" : "";
-                if (!Setup.Confirm($"Install Float Island {Setup.Version}?",
-                        "Float Island installs for this user only, so no administrator rights are needed.\n\n" +
-                        $"Location:\n{dir}\n" +
-                        (options.Length > 0 ? "\nOptions:" + options + "\n" : "") +
-                        "\nRight-click the tray icon any time for the menu; the island itself stays " +
-                        "hidden until Spotify is playing."))
-                    return 0;
+                if (upgrade)
+                {
+                    if (!Setup.Confirm($"Update Float Island to {Setup.Version}?",
+                            $"Float Island is already installed in:\n\n{dir}\n\n" +
+                            "It will be closed, replaced with this version, and restarted. " +
+                            "Your startup and shortcut settings are kept."))
+                        return 0;
+                }
+                else
+                {
+                    string options = (startup ?? true) ? "\n  \u2022 Start with Windows" : "";
+                    options += (desktop ?? true) ? "\n  \u2022 Desktop shortcut" : "";
+                    if (!Setup.Confirm($"Install Float Island {Setup.Version}?",
+                            "Float Island installs for this user only, so no administrator rights are needed.\n\n" +
+                            $"Location:\n{dir}\n" +
+                            (options.Length > 0 ? "\nOptions:" + options + "\n" : "") +
+                            "\nRight-click the tray icon any time for the menu; the island itself stays " +
+                            "hidden until Spotify is playing."))
+                        return 0;
+                    // What the dialog just promised. An upgrade keeps whatever it finds.
+                    startup = true;
+                    desktop = true;
+                }
             }
 
             Setup.Install(dir, appId, register, startup, desktop, silent);
 
             bool runNow = launch;
             if (!silent && !runNow)
-                runNow = Setup.Confirm("Installation complete",
-                    $"Float Island {Setup.Version} is installed.\n\nLaunch it now?");
+                runNow = Setup.Confirm(upgrade ? "Update complete" : "Installation complete",
+                    $"Float Island {Setup.Version} is {(upgrade ? "updated" : "installed")}.\n\nLaunch it now?");
 
             if (runNow) Setup.Launch(dir);
             return 0;

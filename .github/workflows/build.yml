@@ -24,6 +24,56 @@ jobs:
       - name: Offscreen render smoke test
         run: .\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\FloatIsland.exe --skia-shot
 
+      # The installer only used to be compiled on a tag, so a broken setup could sit on main
+      # for days and only surface at release time. Build it (and exercise it) on every push.
+      - name: Build installer
+        run: powershell -ExecutionPolicy Bypass -File installer/build.ps1 -OutDir dist-ci-installer
+
+      # Full round-trip in a throwaway location: install silently, prove the payload and the
+      # Add/Remove Programs entry landed, uninstall, prove nothing is left behind. The setup is
+      # a WinExe, so `& $exe` would not wait - Start-Process -Wait does.
+      - name: Install / uninstall round-trip
+        shell: pwsh
+        run: |
+          $exe   = Resolve-Path 'dist-ci-installer\FloatIsland.Setup.exe'
+          $dir   = Join-Path $env:RUNNER_TEMP 'fi-ci-install'
+          $appid = 'FloatIsland.CI'
+          $arp   = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appid"
+          $run   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+
+          # A fresh install with the defaults: autostart on, desktop shortcut on.
+          $p = Start-Process $exe -ArgumentList '--silent','--dir',"`"$dir`"",'--appid',$appid -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "install exited $($p.ExitCode)" }
+
+          foreach ($f in 'FloatIsland.exe', 'Uninstall.exe', 'libSkiaSharp.dll') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "install is missing $f" }
+          }
+          if (-not (Test-Path $arp)) { throw 'no Add/Remove Programs entry was written' }
+          $auto = (Get-ItemProperty $run -Name $appid -ErrorAction SilentlyContinue).$appid
+          if (-not $auto) { throw 'default install did not enable autostart' }
+          if ((Get-ItemProperty $arp).InstallLocation -ne $dir) {
+            throw 'Add/Remove Programs points at the wrong folder - self-update would misfire'
+          }
+
+          # Upgrade in place with no flags: the user's settings must survive.
+          Remove-ItemProperty $run -Name $appid -ErrorAction SilentlyContinue
+          $p = Start-Process $exe -ArgumentList '--silent','--dir',"`"$dir`"",'--appid',$appid -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "upgrade exited $($p.ExitCode)" }
+          $auto = (Get-ItemProperty $run -Name $appid -ErrorAction SilentlyContinue).$appid
+          if ($auto) { throw 'upgrade re-enabled autostart the user had turned off' }
+
+          # Uninstall. The folder removal is detached (the running uninstaller cannot delete
+          # itself), so give it a few seconds before asserting.
+          $p = Start-Process (Join-Path $dir 'Uninstall.exe') `
+               -ArgumentList '--silent','--uninstall','--dir',"`"$dir`"",'--appid',$appid -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "uninstall exited $($p.ExitCode)" }
+          for ($i = 0; $i -lt 20 -and (Test-Path $dir); $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path $dir) { throw 'uninstall left the install folder behind' }
+          if (Test-Path $arp) { throw 'uninstall left the Add/Remove Programs entry behind' }
+          $auto = (Get-ItemProperty $run -Name $appid -ErrorAction SilentlyContinue).$appid
+          if ($auto) { throw 'uninstall left the autostart value behind' }
+          Write-Host 'installer round-trip OK'
+
       - uses: actions/upload-artifact@v4
         with:
           name: render-samples

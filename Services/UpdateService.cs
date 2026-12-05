@@ -1,7 +1,10 @@
 using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
 
 namespace FloatIsland.Services;
 
@@ -16,6 +19,9 @@ public sealed class UpdateService
     public const string RepoName = "FloatIsland";
     public const string ReleasePage = $"https://github.com/{Owner}/{RepoName}/releases/latest";
 
+    /// <summary>Add/Remove Programs key name the installer writes; also the HKCU Run value name.</summary>
+    public const string AppId = "FloatIsland";
+
     /// <summary>Preferred upgrade asset; falls back to the zip when it is missing.</summary>
     private const string SetupAsset = "FloatIsland.Setup.exe";
     private const string ZipAsset = "FloatIsland-win-x64.zip";
@@ -29,6 +35,56 @@ public sealed class UpdateService
         c.DefaultRequestHeaders.UserAgent.ParseAdd("FloatIsland-Updater/1.0");
         c.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
         return c;
+    }
+
+    /// <summary>The folder this build is running from, without a trailing separator.</summary>
+    public static string RunningDir =>
+        Path.GetFullPath(AppContext.BaseDirectory).TrimEnd(Path.DirectorySeparatorChar);
+
+    // ---------------------------------------------------------------- package id
+
+    private const int APPMODEL_ERROR_NO_PACKAGE = 15700;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern int GetCurrentPackageFullName(ref int packageFullNameLength, StringBuilder? packageFullName);
+
+    /// <summary>True when running from an MSIX package. A packaged app must not update itself by
+    /// downloading and running an installer - the App Installer owns that, and writing to
+    /// %LOCALAPPDATA%\Programs is outside the MSIX model. The update check is skipped there.</summary>
+    public static bool IsPackaged
+    {
+        get
+        {
+            try
+            {
+                int length = 0;
+                int rc = GetCurrentPackageFullName(ref length, null);
+                return rc != APPMODEL_ERROR_NO_PACKAGE;
+            }
+            catch { return false; }
+        }
+    }
+
+    /// <summary>Non-null only when this copy is a registered install - i.e. an Add/Remove
+    /// Programs entry points at the folder we are running from.
+    ///
+    /// A portable unzipped copy returns null, and that is the point: handing such a copy to
+    /// Setup.exe with no arguments would install a <em>second</em> Float Island into
+    /// %LOCALAPPDATA%\Programs, repoint autostart at it, and leave both running. Portable
+    /// copies are told to download instead.</summary>
+    public static string? InstalledDir()
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(
+                $@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{AppId}");
+            if (key?.GetValue("InstallLocation") is not string location) return null;
+
+            string mine = RunningDir;
+            string theirs = Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar);
+            return string.Equals(mine, theirs, StringComparison.OrdinalIgnoreCase) ? mine : null;
+        }
+        catch { return null; }
     }
 
     /// <summary>Current build version, read from the same assembly the badge uses.</summary>
@@ -92,9 +148,10 @@ public sealed class UpdateService
         }
     }
 
-    /// <summary>Downloads the setup asset and starts it. The caller must close the app;
-    /// the installer deletes and replaces the files this process is holding open.</summary>
-    public async Task<bool> DownloadAndRunInstallerAsync(UpdateInfo info, CancellationToken ct = default)
+    /// <summary>Downloads the setup asset and starts it against <paramref name="targetDir"/>.
+    /// The caller must close the app; the installer deletes and replaces the files this process
+    /// is holding open, then relaunches from the same folder.</summary>
+    public async Task<bool> DownloadAndRunInstallerAsync(UpdateInfo info, string targetDir, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(info.SetupUrl)) return false;
         try
@@ -112,7 +169,15 @@ public sealed class UpdateService
             }
 
             Log.Info($"[update] installer downloaded: {file}");
-            Process.Start(new ProcessStartInfo(file) { UseShellExecute = true });
+            // --dir is the whole point: upgrading into the folder we are already running from,
+            // rather than letting setup fall back to its default location and leave a twin.
+            // --silent because the balloon already asked; --launch so the island comes back.
+            var psi = new ProcessStartInfo(file)
+            {
+                UseShellExecute = true,
+                Arguments = $"--silent --launch --dir \"{targetDir}\"",
+            };
+            Process.Start(psi);
             return true;
         }
         catch (Exception ex)

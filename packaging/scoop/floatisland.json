@@ -1,9 +1,9 @@
-﻿{
-    "version": "2.2.7",
+{
+    "version": "2.2.8",
     "description": "Dynamic-island style top-edge overlay for Spotify on Windows 11.",
     "homepage": "https://github.com/morganaji17-gif/FloatIsland",
     "license": "MIT",
-    "url": "https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.7/FloatIsland-win-x64.zip",
+    "url": "https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.8/FloatIsland-win-x64.zip",
     "hash": "REPLACE_WITH_SHA256_OF_ZIP",
     "bin": "FloatIsland.exe",
     "shortcuts": [

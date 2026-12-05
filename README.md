@@ -155,11 +155,37 @@ powershell -ExecutionPolicy Bypass -File .\tools\sign.ps1 -Pfx .\cert.pfx -PfxPa
 `CurrentUser\Root` - where Windows shows a one-time "install this certificate?" prompt.
 Note that a **self-signed** cert only removes Windows' own warning; a reputation-based AV
 such as Trend Micro may still block the exe, which is why a CA- or EV-issued certificate
-(or a folder exception) is the real fix.
+(or a folder exception) is the real fix. This is not hypothetical: a self-extracting
+`FloatIsland.Setup.exe` built from this tree is quarantined by Trend Micro seconds after it
+is written, while the same code run from the framework-dependent `FloatIsland.Setup.dll`
+completes an install normally. Signed, the exe keeps its reputation and stops being flagged.
+
+### Getting a certificate that works in CI
+
+A traditional OV/EV certificate is issued on a hardware token, which cannot be handed to a
+cloud runner. Two options fit this project:
+
+| Service | Cost | How it fits |
+|---|---|---|
+| **Azure Trusted Signing** | ~$10/month | A signing account + certificate profile; the workflow calls the signing API. No token, no `.pfx`. Best fit for a single-maintainer project. |
+| **SignPath.io** | free for OSS | GitHub App based; it signs the artifact in its own step. |
 
 Releases are signed automatically when the `SIGNING_PFX_BASE64` and `SIGNING_PFX_PASSWORD`
-repository secrets are set (a base64 `.pfx`); otherwise the release workflow skips the
-step and ships unsigned zips.
+repository secrets are set (a base64-encoded `.pfx` plus its password); otherwise the
+release workflow skips the step and ships unsigned zips. To wire it up:
+
+```powershell
+# turn an exportable .pfx into the two secrets (gh CLI, or paste in the web UI)
+$b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))
+"$b64" | gh secret set SIGNING_PFX_BASE64
+"the-pfx-password" | gh secret set SIGNING_PFX_PASSWORD
+```
+
+The step signs the two publish folders and, last, `dist-installer\FloatIsland.Setup.exe` -
+last because the app payload is already embedded inside it by that point. If you move to
+Azure Trusted Signing or SignPath, replace the `Sign binaries (optional)` step in
+`.github/workflows/release.yml`; everything downstream reads the signed files and does not
+care which tool produced the signature.
 
 ## Download
 

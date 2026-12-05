@@ -1,4 +1,4 @@
-﻿# Winget manifest template.
+# Winget manifest template.
 #
 # Fill in the SHA256 from the release's SHA256SUMS.txt, then submit via
 # https://github.com/microsoft/winget-pkgs (manifests/<first-letter>/<Publisher>/<Package>/<version>/).
@@ -12,7 +12,7 @@
 #     SilentWithProgress: --silent
 #   ProductCode: FloatIsland        # matches the HKCU Add/Remove Programs key it writes
 PackageIdentifier: morganaji17-gif.FloatIsland
-PackageVersion: 2.2.7
+PackageVersion: 2.2.8
 PackageLocale: en-US
 Publisher: morganaji17-gif
 PackageName: Float Island
@@ -27,7 +27,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: zip
-    InstallerUrl: https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.7/FloatIsland-win-x64.zip
+    InstallerUrl: https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.8/FloatIsland-win-x64.zip
     InstallerSha256: REPLACE_WITH_SHA256_OF_ZIP
     NestedInstallerType: portable
     NestedInstallerFiles:

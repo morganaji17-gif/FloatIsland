@@ -36,9 +36,43 @@ internal static class Setup
 
     // ------------------------------------------------------------------ install
 
-    public static void Install(string dir, string appId, bool register, bool startup, bool desktop, bool silent)
+    /// <summary>True when this appId already has an Add/Remove Programs entry, i.e. a real
+    /// install exists and this run is an upgrade of it rather than a fresh install.</summary>
+    public static bool IsRegistered(string appId)
     {
-        LogLine($"install {Version} -> '{dir}' appId={appId} startup={startup} desktop={desktop} register={register}");
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey($@"{UninstallKeyRoot}\{appId}");
+            return key != null;
+        }
+        catch { return false; }
+    }
+
+    private static string? AutostartValue(string appId)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath);
+            return key?.GetValue(appId) as string;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Installs or upgrades.
+    ///
+    /// <paramref name="startup"/> / <paramref name="desktop"/> are nullable on purpose: null means
+    /// "decide for me", and the decision differs between the two cases. On a fresh install both
+    /// default to yes. On an upgrade they are left exactly as the user had them - a bare setup
+    /// run defaults to enabling autostart and creating a desktop shortcut, which would silently
+    /// flip a setting the user had turned off every time they took an update.
+    /// </summary>
+    public static void Install(string dir, string appId, bool register, bool? startup, bool? desktop, bool silent)
+    {
+        bool upgrade = IsRegistered(appId) || File.Exists(AppExe(dir));
+        LogLine($"install {Version} -> '{dir}' appId={appId} " +
+                $"startup={startup?.ToString() ?? "auto"} desktop={desktop?.ToString() ?? "auto"} " +
+                $"register={register} upgrade={upgrade}");
         StopRunningApp();
 
         string staging = Path.Combine(Path.GetTempPath(), "FloatIslandSetup_" + Guid.NewGuid().ToString("N"));
@@ -70,17 +104,22 @@ internal static class Setup
         CopyWithRetry(Environment.ProcessPath!, UninstallerExe(dir));
 
         WriteShortcut(StartMenuLink, AppExe(dir), "", dir);
-        if (desktop) WriteShortcut(DesktopLink, AppExe(dir), "", dir);
+        // On an upgrade an existing desktop link is refreshed and a missing one stays missing;
+        // it is never deleted, because a hard "don't want one" would take away a shortcut the
+        // user may have created themselves.
+        bool wantDesktop = desktop ?? (upgrade ? File.Exists(DesktopLink) : true);
+        if (wantDesktop) WriteShortcut(DesktopLink, AppExe(dir), "", dir);
         else TryDelete(DesktopLink);
 
         // Same HKCU Run value the in-app "Launch at startup" toggle reads and writes, so the
         // installer and the tray menu never disagree about the state.
-        if (startup) SetAutostart(appId, AppExe(dir));
+        bool wantStartup = startup ?? (upgrade ? AutostartValue(appId) != null : true);
+        if (wantStartup) SetAutostart(appId, AppExe(dir));
         else ClearAutostart(appId);
 
         if (register) RegisterUninstall(dir, appId);
 
-        LogLine("install ok");
+        LogLine($"install ok (desktop={wantDesktop} startup={wantStartup})");
     }
 
     // ---------------------------------------------------------------- uninstall

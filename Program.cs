@@ -17,8 +17,18 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Log the whole exception, not just its message: a bare ".Message" line tells you
+        // nothing about where it came from, and this file is the only post-mortem a WinExe
+        // leaves behind. Note the limit - an access violation inside the runtime is native and
+        // reaches none of these handlers; only a WER crash dump catches that.
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            Log.Error("Domain: " + (e.ExceptionObject as Exception)?.Message);
+            Log.Error($"unhandled (terminating={e.IsTerminating}): {e.ExceptionObject}");
+
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            Log.Error("unobserved task: " + e.Exception);
+            e.SetObserved();
+        };
 
         // Inert diagnostics - they only run when invoked on the command line.
         if (args.Length >= 1 && DiagnosticsFor(args) is { } diag)
