@@ -167,9 +167,9 @@ Grab a file from the **[latest release](https://github.com/morganaji17-gif/Float
 
 | Asset | Size | Needs |
 |---|---|---|
-| `FloatIsland.Setup.exe` | ~139 MB | nothing - **the installer**: run it and you are done |
-| `FloatIsland-win-x64.zip` | ~100 MB | nothing - **self-contained**, unzip and run |
-| `FloatIsland-win-x64-fdd.zip` | ~2 MB | the .NET 10 Desktop Runtime |
+| `FloatIsland.Setup.exe` | ~86 MB | nothing - **the installer**: run it and you are done |
+| `FloatIsland-win-x64.zip` | ~46 MB | nothing - **self-contained**, unzip and run |
+| `FloatIsland-win-x64-fdd.zip` | ~11 MB | the .NET 10 Desktop Runtime |
 
 **Install (easiest)**
 
@@ -483,8 +483,9 @@ with `uiScale`.
 The renderer caches its paints, gradient shaders and glows; creating them per frame cost
 about 2x more. `--skia-bench [frames]` reports the numbers above on your machine.
 
-Disk: the framework-dependent zip is ~2 MB, the self-contained one ~100 MB (the .NET
-runtime dominates).
+Disk: the framework-dependent zip is ~11 MB, the self-contained one ~46 MB
+(`FloatIsland.Setup.exe`, which carries the same self-contained build, is ~86 MB). The .NET
+runtime dominates once it is unpacked.
 
 ## Known limitations
 

@@ -23,6 +23,11 @@
     <SelfContained>true</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Compresses the bundle itself. Without this the installer ships the whole .NET runtime
+         uncompressed (~139 MB); with it the same payload lands around 60 MB. The cost is a
+         slightly slower first-run extraction to %TEMP%\.net, which for a setup that runs once
+         is the right trade. -->
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
     <AssemblyName>FloatIsland.Setup</AssemblyName>
     <RootNamespace>FloatIsland.Setup</RootNamespace>
     <Version>2.2.6</Version>
