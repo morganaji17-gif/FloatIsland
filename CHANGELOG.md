@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.2.7
+
+- Smaller download: `FloatIsland.Setup.exe` is **86 MB instead of 139 MB**. The single-file
+  bundle was shipping the entire .NET runtime uncompressed. Same payload, same install - it
+  just extracts on first run instead of arriving raw.
+
 ## 2.2.6
 
 - New: **one-click installer.** `FloatIsland.Setup.exe` installs the app into
