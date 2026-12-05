@@ -9,7 +9,16 @@ namespace FloatIsland.Services;
 
 public enum LyricsKind { None, Synced, Plain, Instrumental }
 
-public sealed record LrcLine(TimeSpan Time, string Text);
+public sealed record LrcWord(string Text, TimeSpan Time);
+
+/// <summary>One lyric line. <see cref="Words"/> is only populated when the sheet carries
+/// inline word timestamps (enhanced LRC, the <c>&lt;mm:ss.xx&gt;</c> form); a plain sheet
+/// leaves it null and the renderer estimates the split instead.</summary>
+public sealed record LrcLine(TimeSpan Time, string Text, IReadOnlyList<LrcWord>? Words = null);
+
+/// <summary>A word placed inside its line, as a 0..1 fraction of the line's window.
+/// <see cref="From"/> and <see cref="To"/> are what the renderer sweeps between.</summary>
+public readonly record struct LyricWordSpan(string Text, float From, float To);
 
 public sealed record LyricsQuery(string? Title, string? Artist, string? Album, TimeSpan Duration);
 
@@ -185,8 +194,12 @@ public sealed class LrclibProvider : ILyricsProvider
     /// <summary>Scales every timestamp by <paramref name="k"/>. Used only when no correctly
     /// timed sheet exists for the track.</summary>
     internal static List<LrcLine> Stretch(List<LrcLine> lines, double k) =>
-        lines.Select(l => l with { Time = TimeSpan.FromMilliseconds(l.Time.TotalMilliseconds * k) })
-             .ToList();
+        lines.Select(l => l with
+        {
+            Time = TimeSpan.FromMilliseconds(l.Time.TotalMilliseconds * k),
+            Words = l.Words?.Select(w => w with { Time = TimeSpan.FromMilliseconds(w.Time.TotalMilliseconds * k) })
+                             .ToList()
+        }).ToList();
 
     private static async Task<LrcTrack?> GetAsync(int id, CancellationToken ct)
     {
@@ -215,28 +228,113 @@ public sealed class LrclibProvider : ILyricsProvider
         var result = new List<LrcLine>();
         if (string.IsNullOrWhiteSpace(lrc)) return result;
 
-        var rx = new Regex(@"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]");
         foreach (var raw in lrc.Split('\n'))
         {
-            var matches = rx.Matches(raw);
+            var matches = LrcTimeRx.Matches(raw);
             if (matches.Count == 0) continue;
-            var text = rx.Replace(raw, string.Empty).Trim();
-            if (text.Length == 0) continue;
+            var body = LrcTimeRx.Replace(raw, string.Empty).Trim();
+            if (body.Length == 0) continue;
+
+            var words = ParseWords(body);
+            var text = words.Count > 0 ? string.Join(' ', words.Select(w => w.Text)) : body;
 
             foreach (Match m in matches)
-            {
-                int min = int.Parse(m.Groups[1].Value);
-                int sec = int.Parse(m.Groups[2].Value);
-                int ms = 0;
-                if (m.Groups[3].Success)
-                {
-                    var frac = m.Groups[3].Value;
-                    ms = frac.Length switch { 1 => int.Parse(frac) * 100, 2 => int.Parse(frac) * 10, _ => int.Parse(frac) };
-                }
-                result.Add(new LrcLine(new TimeSpan(0, 0, min, sec, ms), text));
-            }
+                result.Add(new LrcLine(TimeOf(m), text, words.Count > 0 ? words : null));
         }
         return result.OrderBy(l => l.Time).ToList();
+    }
+
+    // `[mm:ss.xx]` line tags and `<mm:ss.xx>` inline word tags. Both take `.` or `:` before the
+    // fraction and 1-3 fractional digits (tenths / centiseconds / milliseconds).
+    internal static readonly Regex LrcTimeRx = new(@"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]");
+    internal static readonly Regex LrcWordRx = new(@"<(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?>");
+
+    private static TimeSpan TimeOf(Match m)
+    {
+        int min = int.Parse(m.Groups[1].Value);
+        int sec = int.Parse(m.Groups[2].Value);
+        int ms = 0;
+        if (m.Groups[3].Success)
+        {
+            var frac = m.Groups[3].Value;
+            ms = frac.Length switch { 1 => int.Parse(frac) * 100, 2 => int.Parse(frac) * 10, _ => int.Parse(frac) };
+        }
+        return new TimeSpan(0, 0, min, sec, ms);
+    }
+
+    /// <summary>Splits an enhanced-LRC body on its inline word timestamps. Returns an empty list
+    /// when there are none, so a plain line is stored exactly as written.</summary>
+    internal static List<LrcWord> ParseWords(string body)
+    {
+        var words = new List<LrcWord>();
+        var tags = LrcWordRx.Matches(body);
+        if (tags.Count == 0) return words;
+
+        // Anything before the first inline tag belongs to the line, not to a word.
+        string lead = body[..tags[0].Index].Trim();
+        for (int i = 0; i < tags.Count; i++)
+        {
+            int start = tags[i].Index + tags[i].Length;
+            int end = i + 1 < tags.Count ? tags[i + 1].Index : body.Length;
+            string w = body[start..end].Trim();
+            if (w.Length == 0) continue;
+            if (words.Count == 0 && lead.Length > 0) w = lead + " " + w;
+            words.Add(new LrcWord(w, TimeOf(tags[i])));
+        }
+        return words;
+    }
+
+    /// <summary>The point at which a line's last word stops sounding. LRC carries line starts
+    /// only, so the gap to the next line is all we have - and a long gap is an interlude, not a
+    /// slow line. Estimating the end is what keeps the sweep from crawling across a 30 s break;
+    /// the rest of the gap is where the interlude dots live.</summary>
+    internal static TimeSpan WritableEnd(TimeSpan start, TimeSpan next, string text, TimeSpan? lastWord = null)
+    {
+        double chars = text.Count(c => !char.IsWhiteSpace(c));
+        var end = lastWord is { } lw && lw > start
+            ? lw + TimeSpan.FromMilliseconds(520)          // a word timestamp is a start, not an end
+            : start + TimeSpan.FromMilliseconds(420 + chars * 110);
+        var ceiling = next - TimeSpan.FromMilliseconds(120);
+        if (next > start && end > ceiling) end = ceiling;
+        if (end < start + TimeSpan.FromMilliseconds(400)) end = start + TimeSpan.FromMilliseconds(400);
+        return end;
+    }
+
+    /// <summary>Word placement across a line's window. Inline timestamps win; without them the
+    /// only signal an LRC sheet carries is character count.</summary>
+    internal static List<LyricWordSpan> WordSpans(LrcLine line, TimeSpan start, TimeSpan end)
+    {
+        var spans = new List<LyricWordSpan>();
+        double span = (end - start).TotalMilliseconds;
+        if (span <= 1) return spans;
+
+        var words = line.Words is { Count: > 0 } ? line.Words : EstimateWords(line.Text, start, end);
+        for (int i = 0; i < words.Count; i++)
+        {
+            var to = i + 1 < words.Count ? words[i + 1].Time : end;
+            float from01 = (float)Math.Clamp((words[i].Time - start).TotalMilliseconds / span, 0, 1);
+            float to01 = (float)Math.Clamp((to - start).TotalMilliseconds / span, from01, 1);
+            spans.Add(new LyricWordSpan(words[i].Text, from01, to01));
+        }
+        return spans;
+    }
+
+    /// <summary>Character-weighted guess at word timing: a word's width plus a constant for the
+    /// breath after it is the whole model - LRC has nothing else to give.</summary>
+    internal static List<LrcWord> EstimateWords(string text, TimeSpan start, TimeSpan end)
+    {
+        var words = new List<LrcWord>();
+        var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return words;
+        double span = Math.Max(1, (end - start).TotalMilliseconds);
+        double total = parts.Sum(p => p.Length + 1.6);
+        double acc = 0;
+        foreach (var p in parts)
+        {
+            words.Add(new LrcWord(p, start + TimeSpan.FromMilliseconds(acc / total * span)));
+            acc += p.Length + 1.6;
+        }
+        return words;
     }
 }
 

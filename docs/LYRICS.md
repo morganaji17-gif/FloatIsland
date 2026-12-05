@@ -20,15 +20,16 @@ map is worth holding in the head:
 
 | stage | Spicy | Float Island |
 |---|---|---|
-| **data** | TTML / community syncs, seconds → ms (`×1000` once, at build) | LRC from LRCLIB / local `.lrc`, already ms |
-| **model** | track → lines → words → syllables, each with start + end | track → lines with a start only (no per-word timing) |
-| **state** | `Active` / `Sung` / `NotSung` per unit, recomputed from the clock | derived per frame: `d = i - LyricIndex` |
-| **render** | per-word DOM spans + gradients + shadows, line-level glow | Skia: clipped sweep + gradient + blurred bloom |
+| **data** | TTML / community syncs, seconds → ms (`×1000` once, at build) | LRC from LRCLIB / local `.lrc`, already ms; enhanced LRC carries inline word tags |
+| **model** | track → lines → words → syllables, each with start + end | track → lines → words; line end *estimated* (§4.3), word timing exact only when the sheet has it |
+| **state** | `Active` / `Sung` / `NotSung` per unit, recomputed from the clock | derived per frame: `d = i - LyricIndex`, and `p` per word |
+| **render** | per-word DOM spans + gradients + shadows, line-level glow | per-word Skia text runs: clipped sweep + gradient + blurred bloom |
 | **transport** | a spotify-lyrics-style low-pass clock, jitter-gated | `LivePosition()` extrapolated from SMTC + nudge |
 
-The one structural gap is **stage 2**: LRC carries a line start and nothing
-else, so word-level motion is out of reach until a word-timed format lands
-(see §6). Everything else ports directly.
+The remaining structural gap is **stage 2**: a line's *end* is not in the file,
+and word timing is only there in the enhanced form - so both are estimated where
+they are missing, with the estimate named as such (§6). Everything else ports
+directly.
 
 ---
 
@@ -80,7 +81,9 @@ of field.
 
 ---
 
-## 4. Increment 1 — what shipped
+## 4. What has shipped
+
+### 4.1 Increment 1 — the line's motion
 
 Delivered in `Overlay/IslandRenderer.cs` and `Overlay/SkiaMode.cs`, no new
 dependencies, no timing change:
@@ -109,8 +112,58 @@ Everything respects `Settings.Current.EnableAnimations`: `Step()` already
 snaps when animations are off, so the reduced-motion path is free.
 
 Verify: `--skia-shot` writes `shots/lyrics.png`; the render log prints the
-lit-pixel count for the lyric column (`[shot] lyrics reveal pixels`), so a
-regression in the sweep shows up as a number, not a vibe.
+lit-versus-tail pixel count for the lyric column (`[shot] lyrics sweep pixels`),
+so a regression in the sweep shows up as a number, not a vibe.
+
+### 4.2 Increment 2 — word by word
+
+The line is now laid out as words, each with its own span across the line's
+window (`LyricWordSpan`, `From`/`To` in 0..1):
+
+- **Spans.** Enhanced LRC (`[00:12.00]<00:12.00>Hello <00:12.60>world`) gives
+  real word starts and is parsed by `ParseWords`. Without them
+  (`EstimateWords`) each word gets a share of the window weighted by its length
+  plus a constant for the breath after it - a word's width is the only signal a
+  plain LRC sheet carries.
+- **Per-word sweep.** Every word repeats the increment-1 treatment at its own
+  scale: unsung base, sung run clipped to that word's progress, soft band
+  `clamp(0.35w, 0.35size, 1.6size)` on the leading edge.
+- **The word in flight pops.** A lift of `1.5 * sin(pi*p) * scale` px and a
+  bloom at `sigma = 0.16 * size`, `alpha = 40% * sin(pi*p)` - Spicy's word
+  springs (0.88/0.64 scale, 1.45/0.40 offset, 1.18/0.56 glow) collapsed into a
+  single peak per word, because we have no per-word spring state to keep.
+- **Word-boundary truncation.** A line that does not fit now ends on a whole
+  word plus an ellipsis, instead of being cut mid-glyph.
+
+### 4.3 Increment 3 — the line window and the interlude
+
+The single most important data fix, because it is what makes any of the above
+correct on a real song: **LRC gives a line's start and nothing else.**
+
+`WritableEnd` estimates where the line's last word stops sounding -
+`420 ms + 110 ms per character`, or the last inline word timestamp plus 520 ms
+- and clamps it inside the gap to the next line. The sweep is measured over
+that window, so a 30-second break no longer means a line that crawls for
+30 seconds. What is left of the gap is an interlude: when the line is done and
+the next one is more than **3 s** away (Spicy's floor), the slot that will hold
+the next line shows three breathing dots instead (`InterludeDots`).
+
+Verify: `--selftest` asserts the parser, the span maths, the character
+weighting and all three window clamps; `--skia-shot` renders the same frame with
+word spans and as a single line span and logs both lit-pixel counts, which must
+differ - that is the check that the word path is actually the one drawing.
+
+### 4.4 Cost
+
+| surface | before | now |
+|---|---|---|
+| collapsed | 0.33 ms | 0.35 ms |
+| player | 0.74 ms | 0.77 ms |
+| lyrics | 0.87 ms | **1.20 ms** |
+
+At 60 fps the lyrics page is ~7 % of one core. Word mode costs about 0.13 ms
+over the single line sweep: ~7 words, each with a paint, a gradient shader and
+a clip. `--skia-bench` times the word path, not the fallback.
 
 ---
 
@@ -118,41 +171,47 @@ regression in the sweep shows up as a number, not a vibe.
 
 | phase | what | why it is worth it |
 |---|---|---|
-| **2** | **Interlude dots.** Detect a leading gap ≥ 3 s before a line and breathe three dots in the empty row (pad `−550 ms`). | LRC gives us line *starts*, so a gap before a line is exactly what an instrumental break looks like. High look-per-line-of-code. |
-| **3** | **Word-level sweep.** Split a line on whitespace, distribute `p` across words weighted by character count, and give each word its own `sin(πp)` pop. | This is the single biggest visual jump — but it is a *guess* at word timing, so it ships behind a setting, labelled "estimated", on by default only for lines under ~40 chars. |
-| **4** | **True word timing (TTML).** See §6. | Removes the estimate; unlocks syllable work. |
-| **5** | **Clock discipline.** Add Spicy's low-pass (`500 ms` resync threshold, `300 ms` time constant) around `LivePosition()`. | Our clock already only re-stamps on SMTC events, but SMTC *can* report a stale position after a seek. A low-pass kills the resulting one-frame snap. |
+| **1** | **Clock discipline.** Add Spicy's low-pass (`500 ms` resync threshold, `300 ms` time constant) around `LivePosition()`. | Our clock already only re-stamps on SMTC events, but SMTC *can* report a stale position after a seek. A low-pass kills the resulting one-frame snap. |
+| **2** | **Syllable motion.** Hold the last syllable of a word a beat longer than its length suggests, and ease the word span so long words are not filled linearly. | Removes the one thing the estimate obviously gets wrong: a held note at the end of a word. |
+| **3** | **True word timing (TTML).** See §6. | Replaces the estimate with facts and unlocks real syllable work. |
 
 ---
 
 ## 6. The honest gap: LRC has no word timing
 
-Spicy's word-by-word motion needs **TTML** (Apple's timed-text format), where
-every `<span>` carries `begin`/`end` per word or syllable. LRC does not. We
-cannot invent word timing that is not in the file — we can only estimate it.
+Spicy's word-by-word motion wants **TTML** (Apple's timed-text format), where
+every `<span>` carries `begin`/`end` per word or syllable. Plain LRC has neither.
+We cannot invent timing that is not in the file, so the app has three tiers, and
+it is always visible which one is in play:
 
-Three ways to close it, in order of cost:
+1. **Enhanced LRC** — `[00:12.00]<00:12.00>Hello <00:12.60>world`. Real word
+   starts, parsed and used as-is. This is the A2 form; it costs nothing and it
+   is exact.
+2. **Estimated** — character-weighted across the line's window (§4.2). Wrong on
+   held notes, right on the ordinary case, and *identifiably* wrong: the error
+   is worst on the last word of a line, which is exactly what phase 2 targets.
+3. **TTML** — not wired up. LRCLIB serves LRC only; a second provider behind
+   `ILyricsProvider` can return word spans for the same renderer, because the
+   renderer consumes a `List<LyricWordSpan>` and does not care where it came
+   from.
 
-1. **Estimate** (phase 3) — even distribution across a line, weighted by
-   character count. Wrong on held notes, right on the 80% case. Cheap.
-2. **Derive from TTML when the provider has it** — LRCLIB serves LRC only.
-   A second provider interface (`ILyricsProvider`, already in
-   `Services/LyricsService.cs`) can return word spans; the renderer only
-   needs `Times[i]` to become a list of `(word, start, end)`.
-3. **Community sync** — heavier, and out of scope for the app.
-
-The renderer's shape already accommodates (2): the sweep is driven by a
-closure over `p`, so a per-word `p` array drops in without touching the
-layout code.
+```csharp
+// the renderer's whole contract: text, and where it sits inside the line
+public readonly record struct LyricWordSpan(string Text, float From, float To);
+```
 
 ---
 
 ## 7. What we deliberately did not copy
 
-- **The DOM.** Spicy spans per word in the browser. We clip and gradient a
-  single Skia text call. Cheaper, and it keeps the island's frame budget.
-- **The clock low-pass (for now).** It is phase 5 — our clock is already
-  event-stamped, so the low-pass is a *hardening* step, not a fix.
+- **The DOM.** Spicy spans per word in the browser. We measure, position and
+  clip Skia text runs. Cheaper, and it keeps the island's frame budget.
+- **Per-word springs.** Spicy keeps three springs per word (scale, offset,
+  glow). We collapse them into one `sin(pi*p)` peak per word, which is what the
+  springs look like at rest anyway - and it costs no per-word state to keep
+  across the hundreds of words in a song.
+- **The clock low-pass (for now).** It is phase 1 — our clock is already
+  event-stamped, so the low-pass is *hardening*, not a fix.
 - **The full depth of field.** `6.7` px of blur reads as bokeh on a
   phone-sized Spotify pane; it reads as "out of focus" on a 176 px island.
   We cap at roughly a third of it.

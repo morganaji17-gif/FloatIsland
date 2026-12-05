@@ -50,6 +50,15 @@ internal sealed class IslandFrame
     /// <summary>0----1 spring bloom riding the active line's karaoke progress. Peaks at the
     /// line midpoint (Spicy Lyrics' line-glow curve, `sin(pi*p)`).</summary>
     public float LineGlow;
+    /// <summary>Word placement for the active line, as 0..1 fractions of that line's window.
+    /// Empty means "draw the line as one sweep".</summary>
+    public List<LyricWordSpan> Words = new();
+    /// <summary>1 while the active line is finished and a long gap runs to the next one - the
+    /// slot that would hold the next line shows breathing dots instead.</summary>
+    public float Interlude;
+    /// <summary>When false the decorative motion (word lift, blooms) is skipped; the sweep
+    /// itself stays, because it carries information rather than style.</summary>
+    public bool Animate = true;
     public int Hover = -1;                // 0 prev, 1 play, 2 next, 3 lyrics, 4 collapse
     public int MenuHover = -1;
     public string[] MenuLabels = { "Settings", "Hide island", "Exit" };
@@ -341,8 +350,14 @@ internal sealed class IslandRenderer : IDisposable
                 float lit = 0.55f + 0.45f * Math.Clamp(f.LineFade, 0f, 1f);
                 byte unsungA = (byte)(255 * 0.55f * reveal);
                 byte sungA = (byte)(255 * lit * reveal);
-                KaraokeLine(c, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
-                    f.TintAmount > 0.05f, s, 17.5f * s);
+                ActiveLyricLine(c, f, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
+                    f.TintAmount > 0.05f, s, 17.5f * s, lw);
+            }
+            else if (d == 1 && f.Interlude > 0.5f)
+            {
+                // through an instrumental gap the next line's slot holds the breathing dots
+                byte a = (byte)(255 * reveal);
+                InterludeDots(c, rx, y, f.CatPhase, (f.TintAmount > 0.05f ? accent : White).WithAlpha(a), s);
             }
             else
             {
@@ -812,6 +827,126 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     /// start, peak at the midpoint, zero at the end. <c>sin(pi*p)</c> hits all three exactly, so
     /// the whole envelope is one call.</summary>
     internal static float LineGlowAt(float p) => MathF.Sin(MathF.PI * Math.Clamp(p, 0f, 1f));
+
+    /// <summary>The active lyric row, word by word when the line has word spans (the Spicy
+    /// Lyrics look): every word carries its own soft-edged sweep, the word being sung lifts and
+    /// blooms, and the line keeps a mid-line glow behind the whole run.</summary>
+    private void ActiveLyricLine(SKCanvas c, IslandFrame f, string text, float x, float baseY,
+        byte unsungA, byte sungA, float karaoke, float glow, SKColor accent, bool tinted,
+        float s, float size, float maxW)
+    {
+        var words = f.Words;
+        if (words.Count == 0)     // no spans: the line's own single sweep
+        {
+            KaraokeLine(c, text, x, baseY, unsungA, sungA, karaoke, glow, accent, tinted, s, size);
+            return;
+        }
+
+        float g = Math.Clamp(glow, 0f, 1f);
+        if (f.Animate && g > 0.01f)
+        {
+            // the line-level bloom, behind everything: `shadowBlur = 4 + 8g` px at `g * 50%`
+            float sigma = (4f + 8f * g) * 0.5f * s;
+            using var bloom = new SKPaint
+            {
+                IsAntialias = true, Typeface = _bold, TextSize = size,
+                Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
+                ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
+            };
+            c.DrawText(text, x, baseY, bloom);
+        }
+
+        var probe = P(_bold, size, White);
+        float space = probe.MeasureText(" ");
+        float cx = x;
+        float limit = x + maxW;
+        bool clipped = false;
+
+        for (int i = 0; i < words.Count; i++)
+        {
+            var wd = words[i];
+            float ww = probe.MeasureText(wd.Text);
+            if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
+            if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
+            DrawWord(c, f, wd, cx, baseY, ww, karaoke, unsungA, sungA, accent, tinted, s, size);
+            cx += ww + space;
+        }
+        if (clipped)
+        {
+            using var ell = new SKPaint
+            {
+                IsAntialias = true, Typeface = _bold, TextSize = size,
+                Color = new SKColor(255, 255, 255, unsungA)
+            };
+            c.DrawText("\u2026", cx, baseY, ell);
+        }
+    }
+
+    /// <summary>One word of the active line: the unsung form, then the sung run clipped to this
+    /// word's own progress, with the Spicy soft band on the leading edge. The word in flight
+    /// lifts and blooms by `sin(pi*p)` of its own span.</summary>
+    private void DrawWord(SKCanvas c, IslandFrame f, LyricWordSpan word, float x, float baseY,
+        float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s, float size)
+    {
+        if (w <= 0.5f || string.IsNullOrEmpty(word.Text)) return;
+
+        float p = word.To > word.From
+            ? (karaoke - word.From) / (word.To - word.From)
+            : (karaoke >= word.To ? 1f : 0f);
+        p = Math.Clamp(p, 0f, 1f);
+
+        float pop = f.Animate && p > 0f && p < 1f ? MathF.Sin(MathF.PI * p) : 0f;
+        float lift = -1.5f * pop * s;
+        float y = baseY + lift;
+
+        using (var dim = new SKPaint
+        {
+            IsAntialias = true, Typeface = _bold, TextSize = size,
+            Color = new SKColor(255, 255, 255, unsungA)
+        })
+            c.DrawText(word.Text, x, y, dim);
+
+        if (p <= 0f) return;
+
+        if (pop > 0.02f)
+        {
+            using var bloom = new SKPaint
+            {
+                IsAntialias = true, Typeface = _bold, TextSize = size,
+                Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.4f * pop)),
+                ImageFilter = SKImageFilter.CreateBlur(size * 0.16f, size * 0.16f)
+            };
+            c.DrawText(word.Text, x, y, bloom);
+        }
+
+        float revealW = p * w;
+        float band = Math.Clamp(w * 0.35f, size * 0.35f, size * 1.6f);
+        using var sung = new SKPaint { IsAntialias = true, Typeface = _bold, TextSize = size };
+        sung.Shader = SKShader.CreateLinearGradient(
+            new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
+            new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
+            new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+
+        c.Save();
+        c.ClipRect(new SKRect(x, y - size * 1.6f, x + revealW, y + size * 0.7f));
+        c.DrawText(word.Text, x, y, sung);
+        c.Restore();
+    }
+
+    /// <summary>The three breathing dots Spicy shows through an instrumental gap. They take the
+    /// slot the next line will occupy, so the page keeps its shape while nothing is being sung.
+    /// <paramref name="phase"/> is a free-running seconds clock.</summary>
+    private static void InterludeDots(SKCanvas c, float x, float y, float phase, SKColor color, float s)
+    {
+        float r = 3.1f * s, gap = 11 * s;
+        for (int i = 0; i < 3; i++)
+        {
+            float k = 0.5f + 0.5f * MathF.Sin(phase * 2.1f - i * 0.75f);   // a wave running left to right
+            byte a = (byte)(255 * (0.18f + 0.62f * k));
+            using var dot = new SKPaint { IsAntialias = true, Color = color.WithAlpha(a) };
+            c.DrawCircle(x + i * gap, y - r - 1.2f * s * k, r * (1f + 0.12f * k), dot);
+        }
+    }
 
     /// <summary>The active lyric row: a soft-edged karaoke sweep - an unsung tail at the row's
     /// base alpha, a bright sung run with a gradient leading edge, and a spring-driven bloom that

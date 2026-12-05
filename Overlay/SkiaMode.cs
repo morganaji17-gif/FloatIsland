@@ -36,8 +36,15 @@ internal static class SkiaMode
     private static string _elapsed = "--:--", _duration = "--:--";
     private static readonly List<string> Lines = new();
     private static readonly List<TimeSpan> Times = new();
+    /// <summary>Inline word timestamps per line (enhanced LRC), null where the sheet had none.</summary>
+    private static readonly List<IReadOnlyList<LrcWord>?> LineWords = new();
     private static int _index = -1;
     private static float _scroll, _scrollVel;
+    /// <summary>Word layout for the active lyric line, plus the index it was built for so a
+    /// line change rebuilds it once instead of every frame.</summary>
+    private static readonly List<LyricWordSpan> WordSpans = new();
+    private static int _spanIndex = -1;
+    private static TimeSpan _spanStart, _spanEnd;
     private static float _lyricsReveal, _lineFade = 1f, _lineGlow, _lineGlowVel;
     private static int _lastIndex = -1;
     private static TimeSpan _pos, _durationTs;
@@ -508,10 +515,18 @@ internal static class SkiaMode
         f.LineFade = _lineFade;
 
         // Spicy-style line glow: a spring bloom on the active row, armed only while the lyrics
-        // page is up with something playing, so it cannot hang after a pause or page exit.
+        // page is up with something playing, so it cannot hang after a pause or page exit. The
+        // spring is the envelope and LineGlowAt is the curve, so the bloom peaks at the line's
+        // midpoint and is gone by its end.
         Step(_surface == Surface.Lyrics && _index >= 0 && _playing ? _lineFade : 0f,
             ref _lineGlow, ref _lineGlowVel, dt);
-        f.LineGlow = _lineGlow;
+        f.LineGlow = _lineGlow * IslandRenderer.LineGlowAt(f.Karaoke);
+
+        // word-by-word layout for the active line, and the interlude dots for a long gap
+        RebuildWordSpans();
+        f.Words = WordSpans;
+        f.Interlude = InterludeRunning() ? 1f : 0f;
+        f.Animate = Settings.Current.EnableAnimations;
 
         // body targets + spring
         float targetW = _surface == Surface.Collapsed ? _renderer.CollapsedWidthPx(f.Line, s)
@@ -640,14 +655,45 @@ internal static class SkiaMode
         return _durationTs > TimeSpan.Zero && pos > _durationTs ? _durationTs : pos;
     }
 
+    /// <summary>The window the active line is sung over: its start, and an estimated end that is
+    /// never allowed to run to the next line. The gap that is left over is the interlude.</summary>
+    private static (TimeSpan Start, TimeSpan End) LineWindow()
+    {
+        if (_index < 0 || _index >= Lines.Count || _index >= Times.Count) return (TimeSpan.Zero, TimeSpan.Zero);
+        var start = Times[_index];
+        var next = _index + 1 < Times.Count ? Times[_index + 1] : _durationTs;
+        var lastWord = _index < LineWords.Count && LineWords[_index] is { Count: > 0 } w ? w[^1].Time : (TimeSpan?)null;
+        return (start, LrclibProvider.WritableEnd(start, next, Lines[_index], lastWord));
+    }
+
+    private static void RebuildWordSpans()
+    {
+        var (start, end) = LineWindow();
+        if (_index == _spanIndex && start == _spanStart && end == _spanEnd) return;
+        _spanIndex = _index; _spanStart = start; _spanEnd = end;
+
+        WordSpans.Clear();
+        if (_index < 0 || _index >= Lines.Count || end <= start) return;
+        WordSpans.AddRange(LrclibProvider.WordSpans(
+            new LrcLine(start, Lines[_index], _index < LineWords.Count ? LineWords[_index] : null), start, end));
+    }
+
+    /// <summary>True once the active line has finished sounding and a real gap runs to the next
+    /// one - Spicy's 3 s floor, below which the dots would be noise.</summary>
+    private static bool InterludeRunning()
+    {
+        if (!_playing || _index < 0 || _index + 1 >= Times.Count) return false;
+        var (_, end) = LineWindow();
+        var pos = LivePosition();
+        return pos >= end && (Times[_index + 1] - pos).TotalSeconds >= 3.0;
+    }
+
     private static float KaraokeProgress()
     {
-        float s = (float)_window.Scale;
         if (string.IsNullOrEmpty(_title)) return 1f;
         if (_index < 0 || _index >= Lines.Count) return 1f;                 // title line: fully shown
         if (!_playing) return 1f;
-        var start = Times[_index];
-        var end = _index + 1 < Times.Count ? Times[_index + 1] : _durationTs;
+        var (start, end) = LineWindow();
         double span = (end - start).TotalMilliseconds;
         var pos = LivePosition();
         return span <= 1 ? 1f : (float)Math.Clamp((pos - start).TotalMilliseconds / span, 0, 1);
@@ -1109,11 +1155,12 @@ internal static class SkiaMode
     /// <summary>Clears track-specific state. The frame thread owns disposal of retired covers.</summary>
     private static void ClearTrackDetailsLocked()
     {
-        Lines.Clear(); Times.Clear(); _hasLyrics = false;
+        Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
         _lyricsKind = LyricsKind.None; _lyricsLoading = false;
         _plainLyrics = ""; _lyricsStatus = "";
         _index = -1; _lastIndex = -1; _scroll = 0; _scrollVel = 0;
         _lineGlow = 0; _lineGlowVel = 0;
+        WordSpans.Clear(); _spanIndex = -1;
         if (_cover != null) Retired.Add(_cover);
         _cover = null;
         _tint = new SKColor(8, 9, 11); _hasTint = false;
@@ -1145,7 +1192,7 @@ internal static class SkiaMode
         lock (Gate)
         {
             if (generation != _trackGeneration) return;
-            Lines.Clear(); Times.Clear(); _hasLyrics = false;
+            Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
             _lyricsKind = LyricsKind.None; _lyricsLoading = true;
             _plainLyrics = ""; _lyricsStatus = "";
         }
@@ -1167,7 +1214,7 @@ internal static class SkiaMode
         lock (Gate)
         {
             if (generation != _trackGeneration) return;
-            Lines.Clear(); Times.Clear(); _hasLyrics = false;
+            Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
             _lyricsKind = result.Kind;
             _lyricsLoading = false;
             _plainLyrics = result.Plain ?? "";
@@ -1182,6 +1229,7 @@ internal static class SkiaMode
             {
                 Times.Add(l.Time);
                 Lines.Add(string.IsNullOrWhiteSpace(l.Text) ? "\u266a" : l.Text);
+                LineWords.Add(l.Words is { Count: > 0 } ? l.Words : null);
             }
             _hasLyrics = Lines.Count > 0;
         }
@@ -1242,6 +1290,9 @@ internal static class SkiaMode
             LyricIndex = 20, HasLyrics = true, Playing = true, Progress = 0.42,
             Elapsed = "01:12", Duration = "03:49", LyricsReveal = 1f, LineFade = 1f,
             LineGlow = 0.8f,
+            // word-level layout, so the bench times the path the live app actually uses
+            Words = LrclibProvider.WordSpans(new LrcLine(TimeSpan.Zero, "And I'll tell you all about it"),
+                                             TimeSpan.Zero, TimeSpan.FromSeconds(3)),
             DotsActive = 1, Hover = 1,
             MenuLabels = new[] { "Music", "Lyrics", "Output: Speakers", "Startup: Off", "Hide: On", "Settings", "Collapse", "Exit" },
         };
@@ -1425,6 +1476,10 @@ internal static class SkiaMode
 
         f.Karaoke = 0.72f;
         f.LineGlow = 0.75f;
+        // word-level layout, built exactly the way the live path builds it (estimate, since the
+        // sample sheet is plain LRC); the music surface ignores it
+        f.Words = LrclibProvider.WordSpans(new LrcLine(TimeSpan.Zero, f.LyricLine),
+                                           TimeSpan.Zero, TimeSpan.FromSeconds(2.6));
         ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu", f);
@@ -1449,6 +1504,20 @@ internal static class SkiaMode
         var (sungFull, tailFull) = LyricPixels(r, s, f, 1f, 1f);
         var (sungMid, _) = LyricPixels(r, s, f, 0.35f, 0.2f);
         Log.Info($"[shot] lyrics sweep pixels: sung full={sungFull} tail full={tailFull} sung mid={sungMid}");
+
+        // Proof that the active line sweeps *word by word*: the same frame rendered with word
+        // spans and with a single line span must differ, and in word mode every lit pixel has to
+        // sit left of the sweep head. A line sweep alone would satisfy neither claim by itself.
+        var wordSpans = f.Words;
+        var (wLeft, wRight) = LyricWordSplit(r, s, f, 0.35f);
+        f.Words = new List<LyricWordSpan>();
+        var (lLeft, lRight) = LyricWordSplit(r, s, f, 0.35f);
+        f.Words = wordSpans;
+        Log.Info($"[shot] lyric sweep at 35%: word-mode lit L/R={wLeft}/{wRight} " +
+                 $"line-mode lit L/R={lLeft}/{lRight} (word layout must differ and stay left)");
+        f.Karaoke = 0.35f; f.LineGlow = 0.5f;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics-words", f);
+        f.Karaoke = 0.72f; f.LineGlow = 0.75f;
 
         // proof that the show/hide fade dims the whole frame
         f.Surface = Surface.Music;
@@ -1487,6 +1556,32 @@ internal static class SkiaMode
                 else if (p.Red is > 110 and < 180) tail++;
             }
         return (sung, tail);
+    }
+
+    /// <summary>Counts the near-white (sung) pixels either side of the lyric column's midline.
+    /// With word-by-word layout at 35% of the line, everything lit must be on the left - that is
+    /// what distinguishes a word sweep from a line sweep.</summary>
+    private static (int left, int right) LyricWordSplit(IslandRenderer r, float s, IslandFrame f, float karaoke)
+    {
+        f.Karaoke = karaoke; f.LyricsReveal = 1f; f.LineFade = 1f;
+        f.LineGlow = 0f; f.Animate = false;                       // measure the text, not the glow
+        int w = (int)(WinW * s), h = (int)(WinH * s);
+        var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var surface = SKSurface.Create(info);
+        r.Render(surface.Canvas, w, h, s, f, new IslandLayout(),
+            new IslandMorph { BodyW = 576 * s, BodyH = 176 * s, Radius = 32 * s, Flare = 28 * s, Alpha = 1f });
+        using var bmp = SKBitmap.FromImage(surface.Snapshot());
+        float mid = (480f + 768f) / 2f;
+        int left = 0, right = 0;
+        for (int y = 95; y <= 145; y++)
+            for (int x = 478; x < 790; x++)
+            {
+                var p = bmp.GetPixel(x, y);
+                if (p.Alpha < 250 || p.Red < 230) continue;
+                if (x < mid) left++; else right++;
+            }
+        f.Animate = true;
+        return (left, right);
     }
 
     private static void ProofTint(IslandRenderer r, string dir, float s, IslandFrame f, SKColor tint, string name)

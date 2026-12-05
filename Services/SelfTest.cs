@@ -37,6 +37,43 @@ internal static class SelfTest
         Eq(LrclibProvider.ParseLrc(null).Count, 0, "lrc: null input");
         Eq(LrclibProvider.ParseLrc("[00:01.00]   ").Count, 0, "lrc: blank text dropped");
 
+        // ---- enhanced LRC (inline word timestamps) --------------------------
+        var w1 = LrclibProvider.ParseLrc("[00:12.00]<00:12.00>Hello <00:12.60>world <00:13.40>again");
+        Eq(w1.Count, 1, "lrc words: one line");
+        Eq(w1[0].Text, "Hello world again", "lrc words: line text rebuilt from its words");
+        Eq(w1[0].Words?.Count, 3, "lrc words: word count");
+        Eq(Math.Round(w1[0].Words![1].Time.TotalSeconds, 2), 12.60, "lrc words: second word time");
+        Check(LrclibProvider.ParseLrc("[00:12.00] plain line")[0].Words == null,
+              "lrc words: a plain line carries none");
+
+        // ---- word layout across a line window -------------------------------
+        var plainLine = new LrcLine(TimeSpan.Zero, "And I'll tell you all about it");
+        var estSpans = LrclibProvider.WordSpans(plainLine, TimeSpan.Zero, TimeSpan.FromSeconds(3));
+        Eq(estSpans.Count, 7, "words: split on spaces");
+        Eq(estSpans[0].From, 0f, "words: the first starts at 0");
+        Eq(Math.Round(estSpans[^1].To, 3), 1f, "words: the last ends at 1");
+        Check(estSpans[1].From >= estSpans[0].To, "words: spans run in order");
+        var aboutSpan = estSpans.First(w => w.Text == "about");
+        var itSpan = estSpans.First(w => w.Text == "it");
+        Check(aboutSpan.To - aboutSpan.From > itSpan.To - itSpan.From,
+              "words: a longer word is given more of the window");
+
+        var realSpans = LrclibProvider.WordSpans(w1[0], TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(14));
+        Eq(Math.Round((double)realSpans[1].From, 3), 0.3, "words: inline timestamp wins over the estimate");
+
+        // ---- the line window (end estimate, interlude remainder) -------------
+        var ws = TimeSpan.FromSeconds(10);
+        var endEst = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(12), "short line");
+        Eq(Math.Round(endEst.TotalSeconds, 2), 11.41, "window: end estimated from the character count");
+        var endTight = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(10.5), "short line");
+        Check(endTight <= TimeSpan.FromSeconds(10.5), "window: never runs into the next line");
+        var endGap = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(60), "short line");
+        Check(endGap < TimeSpan.FromSeconds(12), "window: a long gap stays an interlude, not a slow line");
+        var endWords = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(60), "Hello world again",
+                                                  TimeSpan.FromSeconds(13.4));
+        Check(endWords > TimeSpan.FromSeconds(13.9) && endWords < TimeSpan.FromSeconds(14.1),
+              "window: a real last-word time anchors the end");
+
         // ---- lyrics sheet selection ----------------------------------------
         // Two rows, identical declared run time, different edit: the sheet that runs past the
         // track must lose even though its duration looks like a perfect match. This is the

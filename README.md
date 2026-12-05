@@ -32,7 +32,8 @@ continuous shape.
   and it never steals focus.
 - **Spotify only** - Chrome, VLC, YouTube and everything else are ignored.
 - **Synced lyrics** - LRCLIB (free, no API key) and/or a local folder of `.lrc` files,
-  with a karaoke-style reveal of the current line.
+  with a word-by-word karaoke sweep (real word timings when the sheet has them, a
+  character-weighted estimate when it does not) and breathing dots through a long break.
 - **Album tint** - the body follows the dominant colour of the cover art, with a soft
   coloured halo, a tinted progress bar and a matching menu accent.
 - **Real audio-reactive input** - Windows **process loopback capture** isolates Spotify's
@@ -61,6 +62,15 @@ continuous shape.
 | Album tint: green | red | white |
 |:---:|:---:|:---:|
 | <img src="docs/tint_green-crop.png" alt="Green album tint" width="100%"> | <img src="docs/tint_red-crop.png" alt="Red album tint" width="100%"> | <img src="docs/tint_white-crop.png" alt="White album tint" width="100%"> |
+
+### Lyrics, word by word
+
+The active line lights up one word at a time. The frame below is 35 % into the line: the
+sung words are white, the word in flight is lifted and blooming, and the rest of the line
+is still at its unsung weight. Real word timings are used when the sheet has them
+(enhanced LRC); otherwise the split is a character-weighted estimate.
+
+<img src="docs/lyrics-words-crop.png" alt="Word-by-word karaoke sweep, mid-line" width="620">
 
 ### Design notes
 
@@ -338,11 +348,18 @@ Fallbacks are explicit and never fake: *Loading lyrics...*, *Instrumental track*
 The motion language is ported from **Spicy Lyrics**, the Spicetify extension whose
 renderer has been reverse-engineered in the open. The pieces that carry the look:
 
-- **A soft-edged karaoke sweep.** The sung run ends on a gradient band, not a vertical
-  cut, so the sweep reads as light travelling along the line.
-- **A bloom that peaks mid-line.** The active row's glow follows `sin(pi*p)` - zero at the
-  line start, maximum halfway, zero at the end - so it never sits lit after the line is
-  over.
+- **A soft-edged karaoke sweep, word by word.** Every word ends its sung run on a gradient
+  band, not a vertical cut, so the light travels along the line - and it travels *per word*,
+  not per line. Enhanced LRC (`[00:12.00]<00:12.00>Hello <00:12.60>world`) supplies real word
+  starts; a plain sheet gets a character-weighted estimate, whose error the docs name.
+- **A bloom that peaks mid-word.** The word in flight lifts `1.5*sin(pi*p)` px and blooms at
+  `sigma = 0.16*size`; the whole row's glow follows `sin(pi*p)` too - zero at the line start,
+  maximum halfway, zero at the end - so it never sits lit after the line is over.
+- **A line window, not a line gap.** LRC gives a line's start and nothing else, so the end is
+  estimated (`420 ms + 110 ms per character`, clamped to the gap). That is what stops a line
+  crawling across a 30-second break.
+- **Breathing dots through an interlude.** When the active line is done and the next one is
+  more than 3 s away, the slot that will hold it shows three dots instead.
 - **State, not contrast.** The unsung tail sits at ~0.55 while the sung run reaches full;
   rows *above* the active line (already sung) sit slightly darker than the ones below, so
   the page leans forward toward what is coming.
@@ -521,8 +538,8 @@ Measured on a Ryzen 7 7435HS (16 threads), .NET 10 Release x64, 125 % scaling.
 | State | CPU | Notes |
 |---|---|---|
 | Hidden (paused / stopped) | **~0 %** of one core | the render timer drops to a 5 Hz poll and no frame is blitted |
-| Visible, playing | **~2-7 % of one core** (≈0.2-0.5 % of the whole CPU) | 60 fps; the collapsed pill is ~2 %, the lyrics page ~6.4 % |
-| Per frame, measured | 0.33 ms collapsed, 0.74 ms player, 1.07 ms lyrics | `--skia-bench` |
+| Visible, playing | **~2-7 % of one core** (≈0.2-0.5 % of the whole CPU) | 60 fps; the collapsed pill is ~2 %, the lyrics page ~7 % |
+| Per frame, measured | 0.35 ms collapsed, 0.77 ms player, 1.20 ms lyrics | `--skia-bench` |
 
 Working set ~77-110 MB, private ~20-40 MB, 15-30 threads. The surface is a single
 900x300 bitmap pushed with `UpdateLayeredWindow` (≈1.1 MB per frame at 60 fps); it grows
@@ -532,7 +549,9 @@ The renderer caches its paints, gradient shaders and glows; creating them per fr
 about 2x more. `--skia-bench [frames]` reports the numbers above on your machine. The
 active-line karaoke sweep is the one part that must build fresh shaders each frame - a
 sweep gradient that follows the playhead and a blurred bloom whose radius rides the line -
-and it costs ~0.2 ms on the lyrics page, which is why that page is the most expensive.
+and it costs ~0.15 ms on the lyrics page. Word-by-word mode adds ~0.13 ms on top (a paint,
+a gradient and a clip per word, ~7 words a line); together they are why that page is the
+most expensive.
 
 Disk: the framework-dependent zip is ~11 MB, the self-contained one ~46 MB
 (`FloatIsland.Setup.exe`, which carries the same self-contained build, is ~86 MB). The .NET
