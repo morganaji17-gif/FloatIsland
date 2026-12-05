@@ -11,7 +11,7 @@
     <SelfContained>false</SelfContained>
     <AssemblyName>FloatIsland</AssemblyName>
     <RootNamespace>FloatIsland</RootNamespace>
-    <Version>2.2.5</Version>
+    <Version>2.2.6</Version>
     <Authors>Float Island contributors</Authors>
     <Product>Float Island</Product>
     <Description>Dynamic-island style top-edge overlay for Spotify on Windows 11.</Description>
@@ -28,5 +28,13 @@
     <None Include="Assets\Fonts\*.ttf" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\app.ico" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Assets\logo.png" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- installer/ is a separate project (its own Main, its own output). The SDK's default
+         **/*.cs glob would otherwise pull those sources into this one and collide on entry point. -->
+    <Compile Remove="installer/**" />
+    <None Remove="installer/**" />
+    <EmbeddedResource Remove="installer/**" />
+    <Content Remove="installer/**" />
   </ItemGroup>
 </Project>

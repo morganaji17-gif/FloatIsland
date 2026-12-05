@@ -227,18 +227,144 @@ internal static class SkiaMode
         _forceShowUntil = Environment.TickCount64 + 4500;
         _window.Show();
         _window.StartTimer(TimerMs);
-        _window.EnableTray(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"), "Float Island - left click to show");
-        _window.OnTrayShow = () => { _forceShowUntil = Environment.TickCount64 + 5000; SetSurface(Surface.Collapsed); };
+        _window.EnableTray(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"),
+                           $"Float Island {UpdateService.CurrentLabel} - left click to show");
+        _window.TrayMenu = BuildTrayMenu;
+        _window.OnTrayCommand = OnTrayCommand;
+        _window.OnTrayActivate = () => { _forceShowUntil = Environment.TickCount64 + 5000; SetSurface(Surface.Collapsed); };
         _window.OnShowRequested = () => { _forceShowUntil = Environment.TickCount64 + 6000; SetSurface(Surface.Collapsed); };
-        _window.OnTrayExit = () => _window.Close();
         _window.OnHotkey = OnHotkey;
         ApplyHotkeys();
+
+        // Silent release check a few seconds in, so it never competes with startup.
+        _ = Task.Run(async () =>
+        {
+            try { await Task.Delay(8000); await CheckForUpdatesAsync(userInitiated: false); }
+            catch (Exception ex) { Log.Debug("[update] startup check: " + ex.Message); }
+        });
+
         Log.Info($"[skia] overlay running (skia path) {IslandRenderer.VersionLabel()}");
         OverlayWindow.RunLoop();
         OverlayWindow.UnregisterHotkeys(_window.Handle);
         _window.RemoveTray();
         _capture?.Stop();
         Log.Info("[skia] overlay ended");
+    }
+
+    // ────────────────────────────────────────────────────────────────────── tray
+    private static readonly UpdateService Updater = new();
+    private static UpdateService.UpdateInfo? _pendingUpdate;
+    private static bool _updateCheckRunning;
+
+    /// <summary>Built fresh on every right-click so the menu reflects live state (startup flag,
+    /// a waiting update) instead of whatever was true when the icon was added.</summary>
+    private static IReadOnlyList<OverlayWindow.TrayItem> BuildTrayMenu() => new List<OverlayWindow.TrayItem>
+    {
+        new("Show island"),
+        new("", Separator: true),
+        new("Music"),
+        new("Lyrics"),
+        new("Settings"),
+        new("", Separator: true),
+        new("Launch at startup", Checked: Startup.IsEnabled),
+        new(_pendingUpdate == null ? "Check for updates" : $"Update to {_pendingUpdate.Label}\u2026"),
+        new("", Separator: true),
+        new($"About Float Island {UpdateService.CurrentLabel}"),
+        new("Quit"),
+    };
+
+    private static void OnTrayCommand(int index)
+    {
+        var items = BuildTrayMenu();
+        if (index < 0 || index >= items.Count) return;
+        string label = items[index].Text;
+        Log.Info($"[skia] tray command '{label}'");
+
+        switch (label)
+        {
+            case "Show island":
+                _forceShowUntil = Environment.TickCount64 + 5000;
+                SetSurface(Surface.Collapsed);
+                return;
+            case "Music": ShowSurface(Surface.Music); return;
+            case "Lyrics": ShowSurface(Surface.Lyrics); return;
+            case "Settings": ShowSurface(Surface.Settings); return;
+            case "Launch at startup":
+                Startup.IsEnabled = !Startup.IsEnabled;
+                RebuildMenu();
+                return;
+            case "Check for updates":
+                _ = CheckForUpdatesAsync(userInitiated: true);
+                return;
+            case "Quit":
+                _window.Close();
+                return;
+        }
+
+        if (label.StartsWith("Update to ", StringComparison.Ordinal)) { _ = InstallUpdateAsync(); return; }
+        if (label.StartsWith("About ", StringComparison.Ordinal))
+            _window.ShowBalloon($"Float Island {UpdateService.CurrentLabel}",
+                                "Dynamic island for Spotify. Right-click for the menu, click the island to resize it.");
+    }
+
+    /// <summary>Surfaces a panel even while nothing is playing (the island is otherwise hidden).</summary>
+    private static void ShowSurface(Surface surface)
+    {
+        _forceShowUntil = Environment.TickCount64 + 8000;
+        SetSurface(surface);
+        if (!_window.IsVisible) _window.Show();
+    }
+
+    /// <summary>Background release check. Silent on success unless the user asked for it.</summary>
+    private static async Task CheckForUpdatesAsync(bool userInitiated)
+    {
+        if (_updateCheckRunning) return;
+        _updateCheckRunning = true;
+        try
+        {
+            if (userInitiated) _window.ShowBalloon("Float Island", "Checking for updates\u2026");
+            _pendingUpdate = await Updater.CheckAsync(UpdateService.Current);
+
+            if (_pendingUpdate == null)
+            {
+                if (userInitiated)
+                    _window.ShowBalloon("Float Island", $"You are on the latest version ({UpdateService.CurrentLabel}).");
+                return;
+            }
+
+            _window.ShowBalloon("Update available",
+                $"Float Island {_pendingUpdate.Label} is out. Right-click the tray icon and choose Update to install it.");
+        }
+        catch (Exception ex) { Log.Debug("[update] " + ex.Message); }
+        finally { _updateCheckRunning = false; }
+    }
+
+    /// <summary>Downloads the setup asset and hands over to it. Falls back to the release page
+    /// when the release carries nothing the app can install by itself.</summary>
+    private static async Task InstallUpdateAsync()
+    {
+        var info = _pendingUpdate;
+        if (info == null) { _ = CheckForUpdatesAsync(userInitiated: true); return; }
+
+        if (!info.SelfInstallable)
+        {
+            _window.ShowBalloon("Float Island", $"Opening the {info.Label} download page\u2026");
+            UpdateService.OpenReleasePage(info.PageUrl);
+            return;
+        }
+
+        _window.ShowBalloon("Downloading update", $"Float Island {info.Label} \u2014 the app closes when the installer starts.");
+        if (await Updater.DownloadAndRunInstallerAsync(info))
+        {
+            Log.Info("[update] handing over to the installer");
+            _window.Close();     // the installer replaces the files this process is holding open
+        }
+        else
+        {
+            _window.ShowBalloon("Update failed", "Could not download the installer. Opening the release page.",
+                                warning: true);
+            UpdateService.OpenReleasePage(info.PageUrl);
+        }
     }
 
     // ────────────────────────────────────────────────────────────────────── frame
@@ -929,6 +1055,13 @@ internal static class SkiaMode
             _capture = null;
             _capturePid = 0;
         }
+
+        if (trackChanged)
+            // Keep the tray tooltip on the current track: hovering the icon then tells the
+            // user what is playing without needing the island on screen.
+            _window.UpdateTrayTip(t.HasTrack
+                ? $"{t.Title} \u2014 {t.Artist} \u00b7 Float Island {UpdateService.CurrentLabel}"
+                : $"Float Island {UpdateService.CurrentLabel} - left click to show");
 
         if (trackChanged && t.HasTrack) await LoadLyricsAsync(t, generation);
     }

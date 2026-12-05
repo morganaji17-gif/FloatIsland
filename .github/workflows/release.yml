@@ -23,13 +23,33 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # A tag release builds the version it is tagged with, so the app badge, the installer's
+      # Add/Remove Programs entry and the release name can never drift apart.
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $v = $env:GITHUB_REF -replace '^refs/tags/v', ''
+          } else {
+            $v = ([xml](Get-Content FloatIsland.csproj)).Project.PropertyGroup.Version |
+                 Where-Object { $_ } | Select-Object -First 1
+          }
+          if (-not $v) { throw 'could not resolve a version' }
+          Write-Host "version = $v"
+          "version=$v" >> $env:GITHUB_OUTPUT
+
       # Self-contained: no .NET runtime needed on the user's machine. Just unzip and run.
       - name: Publish (self-contained)
-        run: dotnet publish FloatIsland.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -o dist
+        run: dotnet publish FloatIsland.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:Version=${{ steps.ver.outputs.version }} -o dist
 
       # Tiny variant for people who already have the .NET 10 Desktop Runtime.
       - name: Publish (framework-dependent)
-        run: dotnet publish FloatIsland.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained false -o dist-fdd
+        run: dotnet publish FloatIsland.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained false -p:Version=${{ steps.ver.outputs.version }} -o dist-fdd
+
+      # One-click Setup.exe: the published app is zipped and embedded inside it.
+      - name: Build installer
+        run: powershell -ExecutionPolicy Bypass -File installer/build.ps1 -OutDir dist-installer -Version ${{ steps.ver.outputs.version }}
 
       - name: Sign binaries (optional)
         if: env.SIGN_PFX_BASE64 != ''
@@ -39,6 +59,8 @@ jobs:
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
           ./tools/sign.ps1 -Pfx $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -Path dist
           ./tools/sign.ps1 -Pfx $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -Path dist-fdd
+          # Signed last: the payload is already compiled in at this point.
+          ./tools/sign.ps1 -Pfx $pfx -PfxPassword $env:SIGN_PFX_PASSWORD -Path dist-installer\FloatIsland.Setup.exe
           Remove-Item $pfx -Force
 
       - name: Add helper script + readme to the zips
@@ -53,25 +75,32 @@ jobs:
           2. Optional: create Start Menu / Desktop shortcuts
              powershell -ExecutionPolicy Bypass -File .\Shortcuts.ps1
 
-          The app is hidden until Spotify is playing. Right-click the island for the menu;
+          The app is hidden until Spotify is playing. Right-click the tray icon for the menu;
           the Settings row there covers scale, opacity, accent and monitor.
           If Windows SmartScreen warns, choose More info -> Run anyway.
           "@
           Set-Content dist\README.txt -Value $readme -Encoding UTF8
           Set-Content dist-fdd\README.txt -Value $readme -Encoding UTF8
 
+      - name: Copy installer into the release set
+        run: Copy-Item dist-installer\FloatIsland.Setup.exe FloatIsland.Setup.exe
+
       - name: Zip
         run: |
           Compress-Archive -Path dist\* -DestinationPath FloatIsland-win-x64.zip
           Compress-Archive -Path dist-fdd\* -DestinationPath FloatIsland-win-x64-fdd.zip
-          Get-FileHash FloatIsland-win-x64.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  FloatIsland-win-x64.zip" } | Set-Content SHA256SUMS.txt
-          Get-FileHash FloatIsland-win-x64-fdd.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  FloatIsland-win-x64-fdd.zip" } | Add-Content SHA256SUMS.txt
+          $sums = @()
+          foreach ($f in 'FloatIsland.Setup.exe', 'FloatIsland-win-x64.zip', 'FloatIsland-win-x64-fdd.zip') {
+            $sums += "$((Get-FileHash $f -Algorithm SHA256).Hash)  $f"
+          }
+          $sums | Set-Content SHA256SUMS.txt
 
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            FloatIsland.Setup.exe
             FloatIsland-win-x64.zip
             FloatIsland-win-x64-fdd.zip
             SHA256SUMS.txt
@@ -81,5 +110,6 @@ jobs:
         with:
           name: FloatIsland-win-x64
           path: |
+            FloatIsland.Setup.exe
             FloatIsland-win-x64*.zip
             SHA256SUMS.txt

@@ -4,6 +4,16 @@ obj/
 publish/
 shots/
 
+# Installer / packaging output
+dist/
+dist-fdd/
+dist-installer/
+installer/build/
+installer/msix/build/
+installer/payload.zip
+*.msix
+*.msixbundle
+
 # Visual Studio / Rider / VS Code
 .vs/
 .idea/

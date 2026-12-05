@@ -31,8 +31,6 @@ internal sealed class OverlayWindow : IDisposable
     public Action? OnRightClick;
     public Action<int, int>? OnMouseMove;
     public Action? OnMouseLeave;
-    public Action? OnTrayShow;
-    public Action? OnTrayExit;
     /// <summary>Raised when a second launch (or another process) asks this island to show.</summary>
     public Action? OnShowRequested;
 
@@ -141,53 +139,118 @@ internal sealed class OverlayWindow : IDisposable
 
     // --------------------------------------------------------------------- tray
     private const uint WM_TRAY = 0x8001;          // WM_APP + 1
-    private const uint NIM_ADD = 0, NIM_DELETE = 2, NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4;
+    private const uint NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
+    private const uint NIF_MESSAGE = 1, NIF_ICON = 2, NIF_TIP = 4, NIF_INFO = 0x10;
+    private const uint NIIF_INFO = 1, NIIF_WARNING = 2;
     private const uint IMAGE_ICON = 1, LR_LOADFROMFILE = 0x10, LR_DEFAULTSIZE = 0x40;
-    private const uint MF_STRING = 0, TPM_RIGHTBUTTON = 2, TPM_RETURNCMD = 0x100;
+    private const uint MF_STRING = 0, MF_SEPARATOR = 0x800, MF_CHECKED = 8, MF_GRAYED = 1;
+    private const uint TPM_RIGHTBUTTON = 2, TPM_RETURNCMD = 0x100, TPM_NONOTIFY = 0x80;
 
-    /// <summary>Adds a notification-area icon; left click shows the island, right click
-    /// pops a small menu (Show / Exit).</summary>
+    /// <summary>One row in the tray context menu. A <see cref="Separator"/> row ignores its text.</summary>
+    public readonly record struct TrayItem(string Text, bool Checked = false, bool Enabled = true, bool Separator = false);
+
+    /// <summary>Queried on every right-click, so the menu can show live state (the startup
+    /// flag, a pending update) without this window knowing anything about them.</summary>
+    public Func<IReadOnlyList<TrayItem>>? TrayMenu;
+
+    /// <summary>Receives the index of the chosen row within the list returned by <see cref="TrayMenu"/>.</summary>
+    public Action<int>? OnTrayCommand;
+
+    /// <summary>Left click or double click on the tray icon.</summary>
+    public Action? OnTrayActivate;
+
+    /// <summary>Adds a notification-area icon: left click activates, right click opens the menu.</summary>
     public void EnableTray(string iconPath, string tip)
     {
         IntPtr icon = LoadImage(IntPtr.Zero, iconPath, IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE);
-        var data = new NOTIFYICONDATA
-        {
-            cbSize = Marshal.SizeOf<NOTIFYICONDATA>(),
-            hWnd = Handle,
-            uID = 1,
-            uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            uCallbackMessage = WM_TRAY,
-            hIcon = icon,
-            szTip = tip,
-        };
+        if (icon == IntPtr.Zero) Log.Warn($"tray: icon not loaded from '{iconPath}'");
+        var data = NewTrayData();
+        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        data.hIcon = icon;
+        data.szTip = tip;
         _trayAdded = Shell_NotifyIcon(NIM_ADD, ref data);
         if (!_trayAdded) Log.Warn("tray: Shell_NotifyIcon failed");
+    }
+
+    /// <summary>Swaps the hover text without re-adding the icon.</summary>
+    public void UpdateTrayTip(string tip)
+    {
+        if (!_trayAdded) return;
+        var data = NewTrayData();
+        data.uFlags = NIF_TIP;
+        data.szTip = tip;
+        Shell_NotifyIcon(NIM_MODIFY, ref data);
+    }
+
+    /// <summary>Raises a tray balloon. Windows 10+ renders this as a normal toast, which is
+    /// how the app tells the user something without stealing focus.</summary>
+    public void ShowBalloon(string title, string text, bool warning = false)
+    {
+        if (!_trayAdded) return;
+        var data = NewTrayData();
+        data.uFlags = NIF_INFO;
+        data.szInfoTitle = title;
+        data.szInfo = text;
+        data.dwInfoFlags = warning ? NIIF_WARNING : NIIF_INFO;
+        data.uTimeoutOrVersion = 8000;
+        Shell_NotifyIcon(NIM_MODIFY, ref data);
     }
 
     public void RemoveTray()
     {
         if (!_trayAdded) return;
-        var data = new NOTIFYICONDATA { cbSize = Marshal.SizeOf<NOTIFYICONDATA>(), hWnd = Handle, uID = 1 };
+        var data = NewTrayData();
         Shell_NotifyIcon(NIM_DELETE, ref data);
         _trayAdded = false;
     }
 
+    private NOTIFYICONDATA NewTrayData() => new()
+    {
+        cbSize = Marshal.SizeOf<NOTIFYICONDATA>(),
+        hWnd = Handle,
+        uID = 1,
+        // Load-bearing: with NIF_MESSAGE set but this left at 0, Windows posts the click to
+        // WM_NULL and the tray icon silently never responds.
+        uCallbackMessage = WM_TRAY,
+        szTip = "",
+        szInfo = "",
+        szInfoTitle = "",
+    };
+
     private void ShowTrayMenu()
     {
+        var items = TrayMenu?.Invoke() ?? Array.Empty<TrayItem>();
         IntPtr menu = CreatePopupMenu();
-        AppendMenu(menu, MF_STRING, 1, "Show island");
-        AppendMenu(menu, MF_STRING, 2, "Exit");
-        GetCursorPos(out var pt);
-        SetForegroundWindow(Handle);
-        int cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.X, pt.Y, 0, Handle, IntPtr.Zero);
-        DestroyMenu(menu);
+        var ids = new Dictionary<int, int>();          // command id -> index into items
+        uint id = 1;
+        for (int i = 0; i < items.Count; i++)
+        {
+            var item = items[i];
+            if (item.Separator) { AppendMenu(menu, MF_SEPARATOR, 0, null); continue; }
+            uint flags = MF_STRING;
+            if (item.Checked) flags |= MF_CHECKED;
+            if (!item.Enabled) flags |= MF_GRAYED;
+            AppendMenu(menu, flags, id, item.Text);
+            ids[(int)id] = i;
+            id++;
+        }
 
-        if (cmd == 1) OnTrayShow?.Invoke();
-        else if (cmd == 2) OnTrayExit?.Invoke();
+        GetCursorPos(out var pt);
+        // Without SetForegroundWindow the popup survives a click elsewhere and looks stuck.
+        SetForegroundWindow(Handle);
+        int cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.X, pt.Y, 0, Handle, IntPtr.Zero);
+        DestroyMenu(menu);
+        // TrackPopupMenu leaves an empty message behind; without this the next menu can need
+        // two clicks to open.
+        PostMessage(Handle, 0x0000 /*WM_NULL*/, IntPtr.Zero, IntPtr.Zero);
+
+        if (cmd > 0 && ids.TryGetValue(cmd, out int index)) OnTrayCommand?.Invoke(index);
     }
 
     private bool _trayAdded;
 
+    /// <summary>NOTIFYICONDATAW, Vista+ layout: carries the balloon fields so
+    /// <see cref="ShowBalloon"/> can reuse the struct the icon was added with.</summary>
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct NOTIFYICONDATA
     {
@@ -198,6 +261,14 @@ internal sealed class OverlayWindow : IDisposable
         public uint uCallbackMessage;
         public IntPtr hIcon;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string szTip;
+        public uint dwState;
+        public uint dwStateMask;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string szInfo;
+        public uint uTimeoutOrVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string szInfoTitle;
+        public uint dwInfoFlags;
+        public Guid guidItem;
+        public IntPtr hBalloonIcon;
     }
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
@@ -205,7 +276,7 @@ internal sealed class OverlayWindow : IDisposable
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr LoadImage(IntPtr instance, string name, uint type, int cx, int cy, uint load);
     [DllImport("user32.dll")] private static extern IntPtr CreatePopupMenu();
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(IntPtr menu, uint flags, uint id, string text);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool AppendMenu(IntPtr menu, uint flags, uint id, string? text);
     [DllImport("user32.dll")] private static extern bool DestroyMenu(IntPtr menu);
     [DllImport("user32.dll")] private static extern int TrackPopupMenu(IntPtr menu, uint flags, int x, int y, int reserved, IntPtr hwnd, IntPtr rect);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
@@ -456,7 +527,9 @@ internal sealed class OverlayWindow : IDisposable
                     return new IntPtr(1);                                                        // TRUE ---- handled
                 case WM_TRAY:
                     uint trayMsg = (uint)(lParam.ToInt64() & 0xFFFF);
-                    if (trayMsg == 0x0205 /*WM_RBUTTONUP*/ || trayMsg == 0x0202 /*WM_LBUTTONUP*/) self.ShowTrayMenu();
+                    if (trayMsg == 0x0205 /*WM_RBUTTONUP*/) self.ShowTrayMenu();
+                    else if (trayMsg == 0x0202 /*WM_LBUTTONUP*/ || trayMsg == 0x0203 /*WM_LBUTTONDBLCLK*/)
+                        self.OnTrayActivate?.Invoke();
                     return IntPtr.Zero;
                 case WM_RBUTTONUP:
                     self.OnRightClick?.Invoke();

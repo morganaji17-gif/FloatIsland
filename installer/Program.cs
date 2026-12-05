@@ -1,0 +1,98 @@
+namespace FloatIsland.Setup;
+
+/// <summary>
+/// Float Island setup / uninstaller.
+///
+/// A normal double-click installs for the current user only, so Windows never shows a UAC
+/// prompt. The app is embedded in this executable, which makes the whole flow "unpack, create
+/// shortcuts, register an entry in Add/Remove Programs" - and the matching uninstall puts all
+/// of it back.
+///
+/// Scripted / silent use (nothing is asked, exit code 0 on success):
+///   FloatIsland.Setup.exe --silent [--dir &lt;path&gt;] [--no-startup] [--no-desktop]
+///                                  [--no-register] [--appid &lt;id&gt;] [--launch]
+///   FloatIsland.Setup.exe --uninstall [--silent] [--dir &lt;path&gt;] [--appid &lt;id&gt;]
+/// </summary>
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        // One setup at a time. Two instances racing over the same folder is the one way this
+        // flow corrupts itself: both try to write Uninstall.exe and one of them aborts.
+        using var single = new Mutex(initiallyOwned: true, @"Local\FloatIslandSetup", out bool owned);
+        if (!owned)
+        {
+            Setup.LogLine("another setup instance is already running; exiting");
+            if (!Has(args, "--silent"))
+                Setup.Warn("Float Island Setup", "Float Island setup is already running.");
+            return 0;
+        }
+
+        bool uninstall = Has(args, "--uninstall");
+        bool silent = Has(args, "--silent");
+        string dir = Value(args, "--dir") ?? Setup.DefaultDir;
+        string appId = Value(args, "--appid") ?? Setup.AppId;
+        bool register = !Has(args, "--no-register");
+        bool startup = !Has(args, "--no-startup");
+        bool desktop = !Has(args, "--no-desktop");
+        bool launch = Has(args, "--launch");
+
+        try
+        {
+            if (uninstall)
+            {
+                if (!silent && !Setup.Confirm("Remove Float Island?",
+                        $"Float Island will be removed from:\n\n{dir}\n\n" +
+                        "Your settings and logs in %APPDATA%\\FloatIsland are kept."))
+                    return 0;
+
+                Setup.Uninstall(dir, appId, register, silent);
+                if (!silent) Setup.Info("Float Island Setup", "Float Island has been removed.");
+                return 0;
+            }
+
+            if (!silent)
+            {
+                string options = startup ? "\n  \u2022 Start with Windows" : "";
+                options += desktop ? "\n  \u2022 Desktop shortcut" : "";
+                if (!Setup.Confirm($"Install Float Island {Setup.Version}?",
+                        "Float Island installs for this user only, so no administrator rights are needed.\n\n" +
+                        $"Location:\n{dir}\n" +
+                        (options.Length > 0 ? "\nOptions:" + options + "\n" : "") +
+                        "\nRight-click the tray icon any time for the menu; the island itself stays " +
+                        "hidden until Spotify is playing."))
+                    return 0;
+            }
+
+            Setup.Install(dir, appId, register, startup, desktop, silent);
+
+            bool runNow = launch;
+            if (!silent && !runNow)
+                runNow = Setup.Confirm("Installation complete",
+                    $"Float Island {Setup.Version} is installed.\n\nLaunch it now?");
+
+            if (runNow) Setup.Launch(dir);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Setup.LogLine("error: " + ex);
+            if (!silent)
+                Setup.Warn("Float Island Setup",
+                    "Setup could not finish:\n\n" + ex.Message +
+                    $"\n\nDetails were written to:\n{Path.Combine(Path.GetTempPath(), "FloatIsland-setup.log")}");
+            return 1;
+        }
+    }
+
+    private static bool Has(string[] args, string flag) =>
+        args.Any(a => string.Equals(a, flag, StringComparison.OrdinalIgnoreCase));
+
+    private static string? Value(string[] args, string name)
+    {
+        for (int i = 0; i < args.Length - 1; i++)
+            if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
+        return null;
+    }
+}

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Float Island - MSIX package manifest.
+
+  MSIX is the "app store" shape of a Windows install: the OS owns the files, the Start
+  menu entry, the uninstall, and the update path. The trade for that is a hard gate:
+  Windows refuses to install an unsigned package, and the signing certificate's Subject
+  must match Identity/@Publisher here, character for character.
+
+  build-msix.ps1 rewrites Publisher and Version from the command line, so leave the
+  placeholders alone and pass -Publisher / -Version when you build.
+
+  Capabilities: runFullTrust is what lets a packaged Win32 process exist at all; without
+  it the app cannot read the Spotify session (SMTC) or draw a top-edge overlay.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap rescap">
+
+  <Identity
+    Name="morganaji17-gif.FloatIsland"
+    Publisher="CN=Float Island"
+    Version="2.2.5.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>Float Island</DisplayName>
+    <PublisherDisplayName>Float Island</PublisherDisplayName>
+    <Description>Dynamic-island style overlay for Spotify on Windows 11.</Description>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.22621.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="FloatIsland" Executable="FloatIsland.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Float Island"
+        Description="Dynamic island for Spotify. Hidden until music plays; right-click the tray icon for the menu."
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" Square71x71Logo="Assets\Square71x71Logo.png" />
+        <uap:SplashScreen Image="Assets\SplashScreen.png" />
+      </uap:VisualElements>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

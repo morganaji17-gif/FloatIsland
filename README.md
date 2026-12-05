@@ -163,12 +163,38 @@ step and ships unsigned zips.
 
 ## Download
 
-Grab a zip from the **[latest release](https://github.com/morganaji17-gif/FloatIsland/releases/latest)**:
+Grab a file from the **[latest release](https://github.com/morganaji17-gif/FloatIsland/releases/latest)**:
 
 | Asset | Size | Needs |
 |---|---|---|
-| `FloatIsland-win-x64.zip` | ~100 MB | nothing - **self-contained**, just unzip and run |
+| `FloatIsland.Setup.exe` | ~139 MB | nothing - **the installer**: run it and you are done |
+| `FloatIsland-win-x64.zip` | ~100 MB | nothing - **self-contained**, unzip and run |
 | `FloatIsland-win-x64-fdd.zip` | ~2 MB | the .NET 10 Desktop Runtime |
+
+**Install (easiest)**
+
+Run `FloatIsland.Setup.exe`. It installs for the current user only - no administrator prompt -
+into `%LOCALAPPDATA%\Programs\FloatIsland`, adds a Start menu shortcut (and a desktop one if
+you tick it), registers an entry in **Settings -> Apps -> Installed apps** with a working
+Uninstall, and can add the app to Windows startup. It can also start the app when it finishes.
+
+It has no UI beyond a couple of confirmations, so it can also be run unattended:
+
+```powershell
+# install quietly, no startup entry, no desktop shortcut
+FloatIsland.Setup.exe --silent --no-startup --no-desktop
+
+# install somewhere else, under a different app id (useful for testing side by side)
+FloatIsland.Setup.exe --silent --dir "D:\Apps\FloatIsland" --appid FloatIsland.Test
+
+# remove it
+"%LOCALAPPDATA%\Programs\FloatIsland\Uninstall.exe" --uninstall --silent
+```
+
+Every run appends to `%TEMP%\FloatIsland-setup.log`, which is the only way to see what a
+silent install did.
+
+**Portable (no install)**
 
 1. Unzip anywhere (e.g. `C:\Users\<you>\FloatIsland`).
 2. Run `FloatIsland.exe`.
@@ -177,14 +203,20 @@ Grab a zip from the **[latest release](https://github.com/morganaji17-gif/FloatI
    powershell -ExecutionPolicy Bypass -File .\Shortcuts.ps1
    ```
 
-The release zip is **self-contained** (no .NET install required).
+The zips are **self-contained** (no .NET install required).
 
 > **SmartScreen**: the builds are unsigned, so Windows may warn the first time.
 > Choose *More info* -> *Run anyway*. If the file was blocked after unzipping, open the
 > zip's **Properties -> Unblock** before extracting, or right-click the exe ->
 > Properties -> Unblock.
 
-No installer, no background service, no account. It only needs Spotify Desktop running.
+No background service, no account, no telemetry. It only needs Spotify Desktop running.
+
+> **MSIX.** There is also an MSIX packaging path under `installer/msix/`. MSIX is the tidiest
+> install Windows offers, but it will not install unsigned, and the signing certificate's
+> Subject must match the manifest `Publisher` exactly - so it needs the Windows SDK plus a
+> code-signing certificate. `build-msix.ps1` handles both, including a `-SelfSign` mode for
+> local testing.
 
 ## Run it
 
@@ -207,13 +239,40 @@ dotnet build -c Release -p:Platform=x64
 > If a behaviour-based antivirus blocks the freshly built exe, run the same assembly
 > through the runtime instead: `dotnet .\FloatIsland.dll` (see troubleshooting above).
 
-**Install as an app (Start Menu / Desktop shortcut)**
+**Install as an app from source (Start Menu / Desktop shortcut)**
 
 ```powershell
+# the native installer, built from your own tree (app + setup in one go)
+powershell -ExecutionPolicy Bypass -File .\installer\build.ps1
+.\dist\FloatIsland.Setup.exe
+
+# or, simpler: publish + create shortcuts, no registry entry
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 # options: -Startup  (also add a Startup shortcut)
 #          -Dest "D:\Apps\FloatIsland"
 ```
+
+## Tray icon and updates
+
+The island hides itself whenever Spotify is not playing, so the tray icon is the app's home.
+
+| Left-click | Right-click |
+|---|---|
+| brings the island back for a few seconds | opens the menu below |
+
+| Tray row | What it does |
+|---|---|
+| Show island | same as left-click |
+| Music / Lyrics / Settings | opens that surface, even with nothing playing |
+| Launch at startup | toggles the `HKCU\...\Run` entry (the same one the installer writes) |
+| Check for updates | asks GitHub for the latest release; the row becomes *Update to vX* when there is one |
+| Update to vX | downloads `FloatIsland.Setup.exe` and hands over to it - the app closes so the installer can replace it |
+| About Float Island vX | balloon with the running version |
+| Quit | exits |
+
+A few seconds after launch the app checks for a new release by itself. If one exists it says so
+in a tray balloon; nothing is downloaded until you ask. An offline or rate-limited check is not
+an error - you just get no balloon.
 
 ## Interaction
 
@@ -323,11 +382,15 @@ FloatIsland/
     LyricsService.cs           provider abstraction + LRCLIB + local LRC
     AudioOutput.cs             Core Audio volume + output-device switching
     SettingsManager.cs / StartupManager.cs / Log.cs
+    UpdateService.cs           GitHub Releases check + installer hand-over
     SelfTest.cs                --selftest assertions
     IconMaker.cs               --make-icon (draws Assets/app.ico with Skia)
     Diagnostics.cs             --smtc-probe / --art-probe / --lyrics-probe ...
   Assets/Fonts/                Plus Jakarta Sans (SIL OFL 1.1)
   Assets/app.ico               application icon (generated by --make-icon)
+  installer/                   FloatIsland.Setup.csproj + Setup.cs + Program.cs (the installer)
+    build.ps1                  publish app -> embed payload -> dist\FloatIsland.Setup.exe
+    msix/                      AppxManifest.xml + build-msix.ps1 (needs the Windows SDK)
   packaging/                   Scoop + winget manifests
   tools/make-demo.ps1          builds docs/demo.png from the render samples
   tools/make-banner.ps1        builds docs/banner.png for the README

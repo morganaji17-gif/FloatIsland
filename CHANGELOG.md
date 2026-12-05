@@ -1,5 +1,34 @@
 # Changelog
 
+## 2.2.6
+
+- New: **one-click installer.** `FloatIsland.Setup.exe` installs the app into
+  `%LOCALAPPDATA%\Programs\FloatIsland` for the current user - no UAC prompt - creates a Start
+  menu shortcut (and optional desktop one), registers a real *Apps & features* entry with a
+  working Uninstall, and offers to start the app. Nothing is bundled at build time: the payload
+  is the app's own publish output, embedded in the setup binary by `installer/build.ps1`.
+  Silent / scripted use: `--silent`, `--dir`, `--no-startup`, `--no-desktop`, `--no-register`,
+  `--appid`, `--uninstall`. Every run appends to `%TEMP%\FloatIsland-setup.log`.
+- New: **real tray icon.** Right-click it for the whole app: Show island, Music, Lyrics,
+  Settings, *Launch at startup*, *Check for updates*, About, Quit. Left-click brings the island
+  back. This matters because the island hides itself whenever Spotify is not playing, so before
+  this there was no visible sign the app was running. The tooltip tracks the current track.
+- New: **automatic update check.** A few seconds after launch the app asks GitHub for the
+  latest release and, if there is a newer one, says so in a tray balloon. Choosing *Update to
+  vX* downloads `FloatIsland.Setup.exe` and hands over to it; if a release carries no installer
+  it opens the release page instead. The check is silent and failure is not an error - offline
+  or rate-limited just means no balloon.
+- New: **MSIX package path** (`installer/msix/`). `build-msix.ps1` publishes, stages a
+  manifest, generates the tile images from `Assets/logo.png` with `makeappx`, and signs with
+  `signtool`. Windows will not install an unsigned MSIX, and the signing certificate's Subject
+  must match the manifest `Publisher`, so the script takes `-Publisher` / `-Pfx`, or `-SelfSign`
+  for a throwaway test cert. Needs the Windows SDK.
+- New: the release workflow builds and attaches `FloatIsland.Setup.exe`. A tag release now
+  takes its version from the tag, so the badge, the installer's *Apps & features* entry and the
+  release name cannot drift apart.
+- Fix: `NOTIFYICONDATA` now carries the Vista+ balloon fields, and the callback message id is
+  set - without it Windows posted tray clicks to `WM_NULL` and the icon did nothing.
+
 ## 2.2.5
 
 - Fix: the version badge in the menu and Settings read `v2.2` on every 2.2.x build, because
