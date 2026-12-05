@@ -29,6 +29,9 @@ internal static class SkiaMode
     /// fire at once, and two overlapping thumbnail swaps are what freed a cover mid-read.</summary>
     private static readonly SemaphoreSlim RefreshGate = new(1, 1);
     private static bool _playing, _hasTrack, _hasLyrics;
+    private static LyricsKind _lyricsKind = LyricsKind.None;
+    private static bool _lyricsLoading;
+    private static string _plainLyrics = "", _lyricsStatus = "";
     private static double _progress;
     private static string _elapsed = "--:--", _duration = "--:--";
     private static readonly List<string> Lines = new();
@@ -40,6 +43,9 @@ internal static class SkiaMode
     private static TimeSpan _pos, _durationTs;
     private static long _posStamp;
     private static string? _trackKey;
+    // Incremented whenever the published track identity changes, including session loss.
+    // Async artwork/lyrics work must still match this generation before it can publish.
+    private static long _trackGeneration;
 
     private static readonly AudioLevels Levels = new();
     private static ProcessLoopbackCapture? _capture;
@@ -70,6 +76,7 @@ internal static class SkiaMode
 
     // lyric timing nudge + fullscreen hide
     private static int _lyricsOffsetMs;
+    private static bool _lyricsSourceExpanded;
     private static bool _fullscreen;
     private static long _lastFsCheck;
     private static long _lastPosSync;
@@ -309,6 +316,12 @@ internal static class SkiaMode
             f.Playing = _playing; f.HasTrack = _hasTrack; f.Progress = _progress;
             f.Elapsed = _elapsed; f.Duration = _duration;
             f.HasLyrics = _hasLyrics;
+            f.LyricsKind = _lyricsKind;
+            f.LyricsLoading = _lyricsLoading;
+            f.PlainLyrics = _plainLyrics;
+            f.LyricsStatus = _lyricsStatus;
+            f.LyricsSource = Settings.Current.LyricsSource;
+            f.LyricsSourceExpanded = _lyricsSourceExpanded;
             f.Lines = new List<string>(Lines);
             f.LyricIndex = _index;
             f.LyricLine = _index >= 0 && _index < Lines.Count ? Lines[_index] : "";
@@ -341,7 +354,7 @@ internal static class SkiaMode
                      : _surface == Surface.Volume ? 236 * s : 316 * s;
         float targetH = _surface == Surface.Collapsed ? 36 * s
                      : _surface == Surface.Menu ? IslandRenderer.MenuHeightPx(Menu.Length) * s
-                     : _surface == Surface.Settings ? IslandRenderer.SettingsHeightPx() * s
+                     : _surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(_lyricsSourceExpanded) * s
                      : _surface == Surface.Volume ? 44 * s : 176 * s;
         float targetR = _surface == Surface.Collapsed ? 18 * s : _surface == Surface.Menu ? 26 * s
                      : _surface == Surface.Settings ? 28 * s
@@ -500,7 +513,7 @@ internal static class SkiaMode
     }
 
     // ──────────────────────────────────────────────────────────────────── wash tint
-    private static void ComputeTint(SKImage? img)
+    private static void ComputeTint(SKImage? img, long generation)
     {
         var tint = new SKColor(8, 9, 11);
         bool hasTint = false;
@@ -563,6 +576,7 @@ internal static class SkiaMode
 
         lock (Gate)
         {
+            if (generation != _trackGeneration) return;
             _tint = tint; _hasTint = hasTint;
             _washL = left; _washR = right; _washM = Mix(left, right, 0.5);
         }
@@ -571,12 +585,18 @@ internal static class SkiaMode
 
     /// <summary>Swaps the cover and retires the old one. The old image is not disposed here:
     /// the frame thread may still be drawing it, or a frame may have snapshotted it.</summary>
-    private static void PublishCover(SKImage? img)
+    private static bool PublishCover(SKImage? img, long generation)
     {
         lock (Gate)
         {
+            if (generation != _trackGeneration)
+            {
+                img?.Dispose();
+                return false;
+            }
             if (_cover != null) Retired.Add(_cover);
             _cover = img;
+            return true;
         }
     }
 
@@ -688,7 +708,7 @@ internal static class SkiaMode
 
     private static void ClickSettings(float x, float y)
     {
-        if (Inside(_hit.SettingsBack, x, y)) { SetSurface(Surface.Menu); return; }
+        if (Inside(_hit.SettingsBack, x, y)) { _lyricsSourceExpanded = false; SetSurface(Surface.Menu); return; }
 
         for (int i = 0; i < _hit.SettingsSwatches.Length; i++)
             if (Inside(_hit.SettingsSwatches[i], x, y))
@@ -699,6 +719,28 @@ internal static class SkiaMode
                 SetSurface(Surface.Settings);
                 return;
             }
+
+        // lyrics source selector: the value row toggles the option list; each option commits
+        // the setting and refetches lyrics for the track that is already playing.
+        if (Inside(_hit.SettingsLyricsSource, x, y))
+        {
+            _lyricsSourceExpanded = !_lyricsSourceExpanded;
+            Log.Info($"[skia] lyrics source list {(_lyricsSourceExpanded ? "open" : "closed")}");
+            SetSurface(Surface.Settings);
+            return;
+        }
+        if (_lyricsSourceExpanded)
+            for (int i = 0; i < _hit.SettingsLyricsOptions.Length; i++)
+                if (Inside(_hit.SettingsLyricsOptions[i], x, y))
+                {
+                    Settings.Current.LyricsSource = (LyricsSource)i;
+                    Settings.Save();
+                    _lyricsSourceExpanded = false;
+                    Log.Info($"[skia] lyrics source {Settings.Current.LyricsSource}");
+                    _ = RefreshLyricsForCurrentTrackAsync();
+                    SetSurface(Surface.Settings);
+                    return;
+                }
 
         if (Inside(_hit.SettingsMonMinus, x, y)) { CycleMonitor(-1); return; }
         if (Inside(_hit.SettingsMonPlus, x, y)) { CycleMonitor(1); return; }
@@ -770,6 +812,8 @@ internal static class SkiaMode
     {
         if (Inside(_hit.SettingsBack, x, y)) return true;
         if (Inside(_hit.SettingsMonMinus, x, y) || Inside(_hit.SettingsMonPlus, x, y)) return true;
+        if (Inside(_hit.SettingsLyricsSource, x, y)) return true;
+        foreach (var r in _hit.SettingsLyricsOptions) if (Inside(r, x, y)) return true;
         foreach (var r in _hit.SettingsSwatches) if (Inside(r, x, y)) return true;
         return Inside(_hit.SettingsScale, x, y) || Inside(_hit.SettingsOpacity, x, y);
     }
@@ -815,69 +859,173 @@ internal static class SkiaMode
     private static async Task RefreshOnceAsync()
     {
         var t = await Smtc.GetCurrentTrackAsync();
-        if (t == null) return;
+        if (t == null)
+        {
+            ResetTrackState();
+            _capture?.Stop();
+            _capture = null;
+            _capturePid = 0;
+            return;
+        }
 
-            bool newTrack = !string.Equals(_trackKey, t.ThumbnailCacheKey ?? t.Title, StringComparison.Ordinal);
-            if (newTrack)
+        string? key = string.IsNullOrWhiteSpace(t.ThumbnailCacheKey)
+            ? (t.HasTrack ? $"{t.SourceAppId}|{t.Title}|{t.Artist}" : null)
+            : t.ThumbnailCacheKey;
+        bool trackChanged;
+        long generation;
+        lock (Gate)
+        {
+            trackChanged = key != null && !string.Equals(_trackKey, key, StringComparison.Ordinal);
+            if (trackChanged)
             {
-                _trackKey = t.ThumbnailCacheKey ?? t.Title;
-                _index = -1; _scroll = 0; _scrollVel = 0;
-                lock (Gate) { Lines.Clear(); Times.Clear(); _hasLyrics = false; }
+                _trackKey = key;
+                generation = ++_trackGeneration;
+                ClearTrackDetailsLocked();
+            }
+            else generation = _trackGeneration;
+            if (!t.HasTrack && _trackKey != null)
+            {
+                // A session can remain attached while metadata is temporarily unavailable.
+                // Treat the missing track as a loss so the next valid metadata read reloads.
+                _trackKey = null;
+                generation = ++_trackGeneration;
+                trackChanged = true;
+                ClearTrackDetailsLocked();
             }
 
-            lock (Gate)
-            {
-                _title = t.Title ?? ""; _artist = t.Artist ?? "";
-                _hasTrack = t.HasTrack;
-                _playing = t.Status == 2;
-                _pos = t.Position; _posStamp = Environment.TickCount64; _durationTs = t.Duration;
-                _progress = t.Duration.TotalMilliseconds > 0
-                    ? Math.Clamp(t.Position.TotalMilliseconds / t.Duration.TotalMilliseconds, 0, 1) : 0;
-                _elapsed = Fmt(t.Position); _duration = Fmt(t.Duration);
-            }
+            _title = t.Title ?? ""; _artist = t.Artist ?? "";
+            _hasTrack = t.HasTrack;
+            _playing = t.Status == 2;
+            _pos = t.Position; _posStamp = Environment.TickCount64; _durationTs = t.Duration;
+            _progress = t.Duration.TotalMilliseconds > 0
+                ? Math.Clamp(t.Position.TotalMilliseconds / t.Duration.TotalMilliseconds, 0, 1) : 0;
+            _elapsed = Fmt(t.Position); _duration = Fmt(t.Duration);
+        }
 
-            if (t.Thumbnail != null && newTrack)
+        if (trackChanged && t.Thumbnail != null)
+        {
+            try
             {
-                try
+                using var stream = await t.Thumbnail.OpenReadAsync();
+                using var ms = new MemoryStream();
+                using (var rs = stream.AsStreamForRead()) await rs.CopyToAsync(ms);
+                var img = SKImage.FromEncodedData(ms.ToArray());
+                if (img != null)
                 {
-                    using var stream = await t.Thumbnail.OpenReadAsync();
-                    using var ms = new MemoryStream();
-                    using (var rs = stream.AsStreamForRead()) await rs.CopyToAsync(ms);
-                    var img = SKImage.FromEncodedData(ms.ToArray());
-                    if (img != null)
-                    {
-                        // Tint first, publish second: the image is a local until it is published,
-                        // so nothing can dispose it while the pixels are being read.
-                        ComputeTint(img);
-                        PublishCover(img);
-                    }
-                    else Log.Debug("[skia] cover: decode returned null");
+                    // Keep the decoded image local through tint sampling, then transfer ownership
+                    // only if this refresh still belongs to the current track generation.
+                    ComputeTint(img, generation);
+                    if (!PublishCover(img, generation)) img.Dispose();
                 }
-                catch { }
+                else Log.Debug("[skia] cover: decode returned null");
             }
+            catch (Exception ex) { Log.Debug("[skia] cover load: " + ex.Message); }
+        }
 
-            if (t.Status == 2) EnsureCapture();
+        if (t.Status == 2) EnsureCapture();
+        else
+        {
+            _capture?.Stop();
+            _capture = null;
+            _capturePid = 0;
+        }
 
-        if (newTrack && t.HasTrack) await LoadLyricsAsync(t);
+        if (trackChanged && t.HasTrack) await LoadLyricsAsync(t, generation);
+    }
+
+    /// <summary>Clears track-specific state. The frame thread owns disposal of retired covers.</summary>
+    private static void ClearTrackDetailsLocked()
+    {
+        Lines.Clear(); Times.Clear(); _hasLyrics = false;
+        _lyricsKind = LyricsKind.None; _lyricsLoading = false;
+        _plainLyrics = ""; _lyricsStatus = "";
+        _index = -1; _lastIndex = -1; _scroll = 0; _scrollVel = 0;
+        if (_cover != null) Retired.Add(_cover);
+        _cover = null;
+        _tint = new SKColor(8, 9, 11); _hasTint = false;
+        _washL = _washM = _washR = new SKColor(8, 9, 11);
+    }
+
+    private static void ResetTrackState()
+    {
+        lock (Gate)
+        {
+            if (_trackKey == null && !_hasTrack && !_playing && _title.Length == 0 && _artist.Length == 0)
+                return;
+
+            _trackKey = null;
+            ++_trackGeneration;
+            ClearTrackDetailsLocked();
+            _title = _artist = "";
+            _hasTrack = _playing = false;
+            _pos = _durationTs = TimeSpan.Zero;
+            _posStamp = 0; _progress = 0;
+            _elapsed = _duration = "--:--";
+        }
     }
 
     private static string Fmt(TimeSpan t) => t <= TimeSpan.Zero ? "--:--" : $"{(int)t.TotalMinutes:00}:{t.Seconds:00}";
 
-    private static async Task LoadLyricsAsync(TrackInfo t)
+    private static async Task LoadLyricsAsync(TrackInfo t, long generation)
     {
+        lock (Gate)
+        {
+            if (generation != _trackGeneration) return;
+            Lines.Clear(); Times.Clear(); _hasLyrics = false;
+            _lyricsKind = LyricsKind.None; _lyricsLoading = true;
+            _plainLyrics = ""; _lyricsStatus = "";
+        }
+
+        LyricsResult result;
         try
         {
             var q = new LyricsQuery(t.Title, t.Artist, t.Album, t.Duration);
-            var r = await Lyrics.GetAsync(q, Settings.Current, CancellationToken.None);
-            if (r.Kind != LyricsKind.Synced || r.Lines == null) return;
-            lock (Gate)
-            {
-                Lines.Clear(); Times.Clear();
-                foreach (var l in r.Lines) { Times.Add(l.Time); Lines.Add(string.IsNullOrWhiteSpace(l.Text) ? "\u266a" : l.Text); }
-                _hasLyrics = Lines.Count > 0;
-            }
+            result = await Lyrics.GetAsync(q, Settings.Current, CancellationToken.None);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Log.Debug("[skia] lyrics load: " + ex.Message);
+            result = LyricsResult.NotFound;
+        }
+
+        // The new track already cleared old lyrics before this request started. Publish only
+        // synced results, and only while this request still belongs to the current track.
+        lock (Gate)
+        {
+            if (generation != _trackGeneration) return;
+            Lines.Clear(); Times.Clear(); _hasLyrics = false;
+            _lyricsKind = result.Kind;
+            _lyricsLoading = false;
+            _plainLyrics = result.Plain ?? "";
+            _lyricsStatus = result.Kind switch
+            {
+                LyricsKind.Instrumental => IslandRenderer.LyricsStatusText(LyricsKind.Instrumental, false),
+                LyricsKind.None => IslandRenderer.LyricsStatusText(LyricsKind.None, false),
+                _ => "",
+            };
+            if (result.Kind != LyricsKind.Synced || result.Lines == null) return;
+            foreach (var l in result.Lines)
+            {
+                Times.Add(l.Time);
+                Lines.Add(string.IsNullOrWhiteSpace(l.Text) ? "\u266a" : l.Text);
+            }
+            _hasLyrics = Lines.Count > 0;
+        }
+    }
+
+    /// <summary>Refetches lyrics for the already-published track without touching track
+    /// identity. Used when the lyric-source setting changes mid-track. The load is tagged with
+    /// the current generation so a track change racing this call still wins.</summary>
+    private static async Task RefreshLyricsForCurrentTrackAsync()
+    {
+        var t = await Smtc.GetCurrentTrackAsync();
+        long generation;
+        lock (Gate)
+        {
+            if (t == null || !t.HasTrack) { ClearTrackDetailsLocked(); return; }
+            generation = _trackGeneration;
+        }
+        await LoadLyricsAsync(t, generation);
     }
 
     private static void EnsureCapture()
@@ -1252,7 +1400,7 @@ internal static class SkiaMode
         float bodyW = surf switch { Surface.Collapsed => r.CollapsedWidthPx(f.Line, s), Surface.Music => 432 * s, Surface.Lyrics => 576 * s, Surface.Volume => 236 * s, _ => 316 * s };
         float bodyH = surf == Surface.Collapsed ? 36 * s
             : surf == Surface.Menu ? IslandRenderer.MenuHeightPx(f.MenuLabels.Length) * s
-            : surf == Surface.Settings ? IslandRenderer.SettingsHeightPx() * s
+            : surf == Surface.Settings ? IslandRenderer.SettingsHeightPx(f.LyricsSourceExpanded) * s
             : surf == Surface.Volume ? 44 * s : 176 * s;
         float rb = surf == Surface.Collapsed ? 18 * s : surf == Surface.Menu ? 26 * s
             : surf == Surface.Settings ? 28 * s : surf == Surface.Volume ? 22 * s : 32 * s;

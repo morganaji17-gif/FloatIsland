@@ -15,6 +15,8 @@ internal static class AudioOutput
     private static IMMDevice? _device;
     private static IAudioEndpointVolume? _volume;
     private static VolumeCallback? _callback;
+    private static IMMNotificationClient? _notificationClient;
+    private static bool _notificationRegistered;
     private static string _deviceName = "";
     private static string _deviceId = "";
 
@@ -27,6 +29,8 @@ internal static class AudioOutput
         try
         {
             _enum = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+            _notificationClient = new DeviceNotification(OnDefaultDeviceChanged);
+            _notificationRegistered = _enum.RegisterEndpointNotificationCallback(_notificationClient) == 0;
             Attach();
         }
         catch (Exception ex) { Log.Warn("AudioOutput: " + ex.Message); }
@@ -34,28 +38,86 @@ internal static class AudioOutput
 
     public static void Stop()
     {
-        try { if (_volume != null && _callback != null) _volume.UnregisterControlChangeNotify(_callback); } catch { }
-        _volume = null; _device = null; _callback = null;
+        try
+        {
+            if (_notificationRegistered && _enum != null && _notificationClient != null)
+                _enum.UnregisterEndpointNotificationCallback(_notificationClient);
+        }
+        catch { }
+        DetachEndpoint();
+        ReleaseComObject(_enum);
         _enum = null;
+        _notificationClient = null;
+        _notificationRegistered = false;
+    }
+
+    private static void OnDefaultDeviceChanged()
+    {
+        try
+        {
+            Attach();
+            VolumeChanged?.Invoke(Volume, Muted);
+        }
+        catch (Exception ex) { Log.Warn("AudioOutput device change: " + ex.Message); }
+    }
+
+    private static void DetachEndpoint()
+    {
+        try { if (_volume != null && _callback != null) _volume.UnregisterControlChangeNotify(_callback); } catch { }
+        ReleaseComObject(_volume);
+        ReleaseComObject(_device);
+        _volume = null; _device = null; _callback = null;
+        _deviceId = "";
+        _deviceName = "";
+        Volume = 0;
+        Muted = false;
     }
 
     private static void Attach()
     {
         if (_enum == null) return;
-        if (_enum.GetDefaultAudioEndpoint(0 /*eRender*/, 0 /*eMultimedia*/, out var dev) != 0 || dev == null) return;
-        _device = dev;
+        if (_enum.GetDefaultAudioEndpoint(0 /*eRender*/, 0 /*eMultimedia*/, out var dev) != 0 || dev == null)
+        {
+            DetachEndpoint();
+            return;
+        }
 
         dev.GetId(out string id);
+        if (string.Equals(id, _deviceId, StringComparison.OrdinalIgnoreCase) && _volume != null)
+        {
+            ReleaseComObject(dev);
+            return;
+        }
+
+        DetachEndpoint();
+        _device = dev;
         _deviceId = id;
         _deviceName = FriendlyName(dev);
 
         var iid = IID_IAudioEndpointVolume;
-        if (dev.Activate(ref iid, 0x17 /*CLSCTX_ALL*/, IntPtr.Zero, out var iface) != 0 || iface is not IAudioEndpointVolume vol) return;
+        if (dev.Activate(ref iid, 0x17 /*CLSCTX_ALL*/, IntPtr.Zero, out var iface) != 0 || iface is not IAudioEndpointVolume vol)
+        {
+            _deviceName = string.IsNullOrWhiteSpace(_deviceName) ? "Audio device unavailable" : _deviceName;
+            return;
+        }
         _volume = vol;
         _callback = new VolumeCallback(OnVolumeChanged);
         _volume.RegisterControlChangeNotify(_callback);
         _volume.GetMasterVolumeLevelScalar(out float v); Volume = v;
         _volume.GetMute(out bool m); Muted = m;
+        Log.Info($"[audio] attached output '{_deviceName}'");
+    }
+
+    private static void ReleaseComObject(object? value)
+    {
+        try { if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value); } catch { }
+    }
+
+    private sealed class ComLease : IDisposable
+    {
+        private object? _value;
+        public ComLease(object value) => _value = value;
+        public void Dispose() { ReleaseComObject(_value); _value = null; }
     }
 
     private static void OnVolumeChanged()
@@ -68,7 +130,11 @@ internal static class AudioOutput
             Volume = v; Muted = m;
             VolumeChanged?.Invoke(v, m);
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Log.Debug("[audio] volume callback: " + ex.Message);
+            OnDefaultDeviceChanged();
+        }
     }
 
     /// <summary>Active render device friendly names.</summary>
@@ -79,10 +145,16 @@ internal static class AudioOutput
         {
             if (_enum == null) return list;
             if (_enum.EnumAudioEndpoints(0 /*eRender*/, 1 /*DEVICE_STATE_ACTIVE*/, out var col) != 0 || col == null) return list;
+            using var collection = new ComLease(col);
             col.GetCount(out uint n);
             for (uint i = 0; i < n; i++)
             {
-                if (col.Item(i, out var d) == 0 && d != null) list.Add(FriendlyName(d));
+                IMMDevice? device = null;
+                try
+                {
+                    if (col.Item(i, out device) == 0 && device != null) list.Add(FriendlyName(device));
+                }
+                finally { ReleaseComObject(device); }
             }
         }
         catch { }
@@ -96,6 +168,7 @@ internal static class AudioOutput
         {
             if (_enum == null) return _deviceName;
             if (_enum.EnumAudioEndpoints(0, 1, out var col) != 0 || col == null) return _deviceName;
+            using var collection = new ComLease(col);
             col.GetCount(out uint n);
             if (n < 2) return _deviceName;
 
@@ -105,22 +178,27 @@ internal static class AudioOutput
             for (uint i = 0; i < n; i++)
             {
                 if (col.Item(i, out var d) != 0 || d == null) continue;
-                d.GetId(out string id);
-                ids.Add(id);
-                names.Add(FriendlyName(d));
-                if (string.Equals(id, _deviceId, StringComparison.OrdinalIgnoreCase)) cur = ids.Count - 1;
+                try
+                {
+                    d.GetId(out string id);
+                    ids.Add(id);
+                    names.Add(FriendlyName(d));
+                    if (string.Equals(id, _deviceId, StringComparison.OrdinalIgnoreCase)) cur = ids.Count - 1;
+                }
+                finally { ReleaseComObject(d); }
             }
             if (ids.Count < 2) return _deviceName;
 
             int next = (cur + 1) % ids.Count;
             var policy = (IPolicyConfig)new CPolicyConfigClient();
-            policy.SetDefaultEndpoint(ids[next], 0);
-            policy.SetDefaultEndpoint(ids[next], 1);
-            policy.SetDefaultEndpoint(ids[next], 2);
-            Marshal.ReleaseComObject(policy);
+            try
+            {
+                policy.SetDefaultEndpoint(ids[next], 0);
+                policy.SetDefaultEndpoint(ids[next], 1);
+                policy.SetDefaultEndpoint(ids[next], 2);
+            }
+            finally { ReleaseComObject(policy); }
 
-            try { if (_volume != null && _callback != null) _volume.UnregisterControlChangeNotify(_callback); } catch { }
-            _volume = null; _callback = null; _device = null;
             Attach();
             Log.Info($"[audio] output -> {names[next]}");
             return names[next];
@@ -130,19 +208,20 @@ internal static class AudioOutput
 
     private static string FriendlyName(IMMDevice d)
     {
+        IPropertyStore? store = null;
         try
         {
-            d.OpenPropertyStore(0, out var store);
+            if (d.OpenPropertyStore(0, out store) != 0 || store == null) return "";
             var key = new PROPERTYKEY
             {
                 fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"),
                 pid = 14
             };
-            store.GetValue(ref key, out var pv);
-            if (pv.pointer != IntPtr.Zero) return Marshal.PtrToStringUni(pv.pointer) ?? "";
-            return "";
+            if (store.GetValue(ref key, out var pv) != 0 || pv.pointer == IntPtr.Zero) return "";
+            return Marshal.PtrToStringUni(pv.pointer) ?? "";
         }
         catch { return ""; }
+        finally { ReleaseComObject(store); }
     }
 
     private static readonly Guid IID_IAudioEndpointVolume = new("5CDF2C82-841E-4546-9722-0CF74078229A");
@@ -156,6 +235,33 @@ internal static class AudioOutput
     {
         int EnumAudioEndpoints(int dataFlow, int stateMask, out IMMDeviceCollection devices);
         int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice device);
+        int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+        int RegisterEndpointNotificationCallback(IMMNotificationClient client);
+        int UnregisterEndpointNotificationCallback(IMMNotificationClient client);
+    }
+
+    [ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMNotificationClient
+    {
+        void OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string deviceId, uint newState);
+        void OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+        void OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string deviceId);
+        void OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string? defaultDeviceId);
+        void OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string deviceId, PROPERTYKEY key);
+    }
+
+    private sealed class DeviceNotification : IMMNotificationClient
+    {
+        private readonly Action _changed;
+        public DeviceNotification(Action changed) => _changed = changed;
+        public void OnDeviceStateChanged(string deviceId, uint newState) => _changed();
+        public void OnDeviceAdded(string deviceId) => _changed();
+        public void OnDeviceRemoved(string deviceId) => _changed();
+        public void OnDefaultDeviceChanged(int flow, int role, string? defaultDeviceId)
+        {
+            if (flow == 0 /*eRender*/ && role == 0 /*eConsole*/) _changed();
+        }
+        public void OnPropertyValueChanged(string deviceId, PROPERTYKEY key) { }
     }
 
     [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]

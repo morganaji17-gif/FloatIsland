@@ -1,6 +1,7 @@
 using System.IO;
 using SkiaSharp;
 using FloatIsland.Models;
+using FloatIsland.Services;
 
 namespace FloatIsland.Overlay;
 
@@ -25,6 +26,12 @@ internal sealed class IslandFrame
     public int LyricIndex = -1;
     public float LyricScroll;
     public bool HasLyrics;
+    public LyricsKind LyricsKind = LyricsKind.None;
+    public bool LyricsLoading;
+    public string PlainLyrics = "";
+    public string LyricsStatus = "";
+    public LyricsSource LyricsSource = LyricsSource.Auto;
+    public bool LyricsSourceExpanded;
 
     // Finishing touches
     public float Karaoke;                 // 0..1 reveal of the current line
@@ -76,6 +83,9 @@ internal sealed class IslandLayout
 
     // Settings surface: the two sliders expose a generous hit area (visual track is thin).
     public SKRect SettingsScale, SettingsOpacity, SettingsMonMinus, SettingsMonPlus, SettingsBack;
+    public SKRect SettingsLyricsSource;
+    public SKRect[] SettingsLyricsOptions = Array.Empty<SKRect>();
+    public bool SettingsLyricsExpanded;
     public SKRect[] SettingsSwatches = Array.Empty<SKRect>();
 }
 
@@ -296,6 +306,18 @@ internal sealed class IslandRenderer : IDisposable
         float rowH = 31 * s, midY = ctop + (H - 2 * pad) / 2f;
         var slide = (1f - Math.Clamp(f.LyricsReveal, 0f, 1f)) * 14 * s;   // rows slide in from the right
         var accent = AccentOf(f);
+        if (f.LyricsKind == LyricsKind.Plain && !string.IsNullOrWhiteSpace(f.PlainLyrics))
+        {
+            var plain = P(_med, 12 * s, new SKColor(255, 255, 255, 225));
+            DrawWrappedText(c, f.PlainLyrics, lx, ctop + 20 * s, lw, bottom - pad - ctop - 28 * s, 17 * s, plain);
+        }
+        else if (f.LyricsLoading || (f.LyricsKind is LyricsKind.None or LyricsKind.Instrumental) || f.Lines.Count == 0)
+        {
+            var status = P(_semi, 12 * s, new SKColor(255, 255, 255, 190));
+            string message = string.IsNullOrWhiteSpace(f.LyricsStatus)
+                ? LyricsPresentation.StatusText(f.LyricsKind, f.LyricsLoading) : f.LyricsStatus;
+            c.DrawText(Clip(string.IsNullOrWhiteSpace(message) ? "No lyrics found" : message, status, lw), lx, Baseline(status, midY), status);
+        }
         for (int i = 0; i < f.Lines.Count; i++)
         {
             int d = i - f.LyricIndex;
@@ -478,13 +500,14 @@ internal sealed class IslandRenderer : IDisposable
         c.DrawText(label, bx1 + 14 * s, Baseline(pct, cy), pct);
     }
 
-    /// <summary>Settings body height (in DIP): 2 sliders, an accent strip, a monitor stepper, a Back row.</summary>
-    public static float SettingsHeightPx() => 232f;
+    /// <summary>Settings body height (in DIP): sliders, accent, lyric source, monitor, and Back.</summary>
+    public static float SettingsHeightPx(bool lyricsSourceExpanded = false) => lyricsSourceExpanded ? 292f : 264f;
 
     // ---- SETTINGS (316 x SettingsHeightPx)
     private void DrawSettings(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
     {
-        float bodyW = 316 * s, H = SettingsHeightPx() * s;
+        hit.SettingsLyricsExpanded = f.LyricsSourceExpanded;
+        float bodyW = 316 * s, H = SettingsHeightPx(f.LyricsSourceExpanded) * s;
         float cx = w / 2f, xl = cx - bodyW / 2f, xr = cx + bodyW / 2f;
         hit.Collapse = new SKRect(xl, 0, xr, H);
 
@@ -546,8 +569,45 @@ internal sealed class IslandRenderer : IDisposable
                     c.DrawCircle(scx, scy, sw / 2f + 2.5f * s, sel);
         }
 
+        // lyrics source selector
+        float sourceY = sy + 30 * s;
+        c.DrawText("Lyrics", ix0, Baseline(label, sourceY + 8 * s), label);
+        var sourceValue = P(_med, 11 * s, Faint);
+        string sourceText = LyricsSourceLabel(f.LyricsSource);
+        float sourceWidth = 110 * s;
+        var sourceRect = new SKRect(ix1 - sourceWidth, sourceY - 2 * s, ix1, sourceY + 20 * s);
+        hit.SettingsLyricsSource = sourceRect;
+        hit.SettingsLyricsExpanded = f.LyricsSourceExpanded;
+        using (var sourceBg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x12) })
+            c.DrawRoundRect(sourceRect, 6 * s, 6 * s, sourceBg);
+        c.DrawText(sourceText, sourceRect.Left + 8 * s, Baseline(sourceValue, sourceRect.MidY), sourceValue);
+        using (var chevron = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.4f * s, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, Color = Faint })
+        {
+            float arrowX = sourceRect.Right - 10 * s, cy = sourceRect.MidY;
+            if (f.LyricsSourceExpanded) { c.DrawLine(arrowX - 3 * s, cy + 1 * s, arrowX, cy - 2 * s, chevron); c.DrawLine(arrowX, cy - 2 * s, arrowX + 3 * s, cy + 1 * s, chevron); }
+            else { c.DrawLine(arrowX - 3 * s, cy - 1 * s, arrowX, cy + 2 * s, chevron); c.DrawLine(arrowX, cy + 2 * s, arrowX + 3 * s, cy - 1 * s, chevron); }
+        }
+
+        if (f.LyricsSourceExpanded)
+        {
+            var sources = (LyricsSource[])Enum.GetValues(typeof(LyricsSource));
+            float optionY = sourceY + 24 * s, optionH = 22 * s;
+            hit.SettingsLyricsOptions = new SKRect[sources.Length];
+            for (int i = 0; i < sources.Length; i++)
+            {
+                var option = new SKRect(ix1 - 120 * s, optionY + i * optionH, ix1, optionY + (i + 1) * optionH);
+                hit.SettingsLyricsOptions[i] = option;
+                if (sources[i] == f.LyricsSource)
+                    using (var selected = new SKPaint { IsAntialias = true, Color = accent.WithAlpha(65) })
+                        c.DrawRoundRect(option, 5 * s, 5 * s, selected);
+                var optionText = P(_med, 10.5f * s, sources[i] == f.LyricsSource ? White : Faint);
+                c.DrawText(LyricsSourceLabel(sources[i]), option.Left + 8 * s, Baseline(optionText, option.MidY), optionText);
+            }
+        }
+        else hit.SettingsLyricsOptions = Array.Empty<SKRect>();
+
         // monitor stepper
-        float my = sy + 30 * s;
+        float my = sourceY + (f.LyricsSourceExpanded ? 114 : 30) * s;
         float mcy = my + 8 * s;
         c.DrawText("Monitor", ix0, Baseline(label, mcy), label);
         float plusX = ix1 - 10 * s, minusX = ix1 - 96 * s;
@@ -607,6 +667,47 @@ internal sealed class IslandRenderer : IDisposable
         var area = new SKRect(ix0, y, ix1, trackY + 12 * s);
         if (isScale) hit.SettingsScale = area; else hit.SettingsOpacity = area;
         return trackY + 14 * s;
+    }
+
+    internal static string LyricsStatusText(LyricsKind kind, bool loading) => LyricsPresentation.StatusText(kind, loading);
+
+    internal static string LyricsSourceLabel(LyricsSource source) => source switch
+    {
+        LyricsSource.Auto => "Auto",
+        LyricsSource.Lrclib => "LRCLIB",
+        LyricsSource.Local => "Local",
+        LyricsSource.None => "Off",
+        _ => "Auto",
+    };
+
+    private static void DrawWrappedText(SKCanvas c, string text, float x, float y, float width, float height, float lineHeight, SKPaint paint)
+    {
+        var lines = new List<string>();
+        foreach (var paragraph in text.Replace("\r", "").Split('\n'))
+        {
+            if (paragraph.Length == 0) { lines.Add(""); continue; }
+            string current = "";
+            foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string candidate = current.Length == 0 ? word : current + " " + word;
+                if (current.Length > 0 && paint.MeasureText(candidate) > width)
+                {
+                    lines.Add(current);
+                    current = word;
+                }
+                else current = candidate;
+            }
+            if (current.Length > 0) lines.Add(current);
+        }
+
+        int visible = Math.Max(1, (int)(height / lineHeight));
+        for (int i = 0; i < Math.Min(lines.Count, visible); i++)
+        {
+            string line = lines[i];
+            if (i == visible - 1 && lines.Count > visible) line = Clip(line, paint, Math.Max(0, width - paint.MeasureText("…"))) + "…";
+            else line = Clip(line, paint, width);
+            c.DrawText(line, x, y + i * lineHeight, paint);
+        }
     }
 
     /// <summary>Fixed theme colours for the Settings accent picker.</summary>

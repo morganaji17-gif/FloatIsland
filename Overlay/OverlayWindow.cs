@@ -87,6 +87,7 @@ internal sealed class OverlayWindow : IDisposable
     private const uint ULW_ALPHA = 0x02;
     private const uint WM_TIMER = 0x0113, WM_DESTROY = 0x0002, WM_DISPLAYCHANGE = 0x007E, WM_NCHITTEST = 0x0084, WM_HOTKEY = 0x0312;
     private const uint WM_LBUTTONDOWN = 0x0201, WM_RBUTTONUP = 0x0205, WM_MOUSEMOVE = 0x0200, WM_MOUSELEAVE = 0x02A3, WM_SETCURSOR = 0x0020, WM_LBUTTONUP = 0x0202;
+    private const uint WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, WM_GETDLGCODE = 0x0087;
     private const int SW_SHOWNOACTIVATE = 4;
 
     private bool _trackingLeave;

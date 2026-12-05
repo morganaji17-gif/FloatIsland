@@ -1,5 +1,5 @@
-using System.Text.RegularExpressions;
 using FloatIsland.Models;
+using FloatIsland.Overlay;
 
 namespace FloatIsland.Services;
 
@@ -56,6 +56,34 @@ internal static class SelfTest
         var stretchedSheet = LrclibProvider.Stretch(LrclibProvider.ParseLrc(video), track / 287.61);
         Eq(Math.Round(stretchedSheet[^1].Time.TotalSeconds, 1), Math.Round(track, 1),
            "lrc: stretched sheet ends on the track");
+
+        Eq(IslandRenderer.LyricsStatusText(LyricsKind.None, true), "Loading lyrics…", "lyrics: loading message");
+        Eq(IslandRenderer.LyricsStatusText(LyricsKind.None, false), "No lyrics found", "lyrics: not-found message");
+        Eq(IslandRenderer.LyricsStatusText(LyricsKind.Instrumental, false), "Instrumental · no lyrics", "lyrics: instrumental message");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Auto), "Auto", "lyrics source: auto label");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Lrclib), "LRCLIB", "lyrics source: LRCLIB label");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Local), "Local", "lyrics source: local label");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.None), "Off", "lyrics source: off label");
+
+        // ---- settings normalization -----------------------------------------
+        var settings = new AppSettings
+        {
+            UiScale = double.NaN,
+            Opacity = 2.0,
+            LyricsOffsetMs = 9000,
+            MonitorIndex = -4,
+            Accent = (AccentMode)999,
+            LyricsSource = (LyricsSource)999,
+            HorizontalAlign = (HorizontalAlign)999,
+        };
+        SettingsManager.NormalizeForTest(settings);
+        Eq(settings.UiScale, 1.0, "settings: non-finite scale defaults");
+        Eq(settings.Opacity, 1.0, "settings: opacity clamps");
+        Eq(settings.LyricsOffsetMs, 5000, "settings: lyric offset clamps");
+        Eq(settings.MonitorIndex, -1, "settings: monitor lower bound");
+        Eq(settings.Accent, AccentMode.Album, "settings: invalid accent defaults");
+        Eq(settings.LyricsSource, LyricsSource.Auto, "settings: invalid lyrics source defaults");
+        Eq(settings.HorizontalAlign, HorizontalAlign.Center, "settings: invalid alignment defaults");
 
         // ---- Spotify session matching -------------------------------------
         Check(TrackInfo.IsSpotifyApp("Spotify.exe"), "spotify: Spotify.exe");
