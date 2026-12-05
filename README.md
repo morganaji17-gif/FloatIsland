@@ -333,6 +333,27 @@ Providers live behind `ILyricsProvider` (`Services/LyricsService.cs`):
 Fallbacks are explicit and never fake: *Loading lyrics...*, *Instrumental track*,
 *No lyrics found for this track*, *Lyrics (not synchronized)*.
 
+### How the page animates
+
+The motion language is ported from **Spicy Lyrics**, the Spicetify extension whose
+renderer has been reverse-engineered in the open. The pieces that carry the look:
+
+- **A soft-edged karaoke sweep.** The sung run ends on a gradient band, not a vertical
+  cut, so the sweep reads as light travelling along the line.
+- **A bloom that peaks mid-line.** The active row's glow follows `sin(pi*p)` - zero at the
+  line start, maximum halfway, zero at the end - so it never sits lit after the line is
+  over.
+- **State, not contrast.** The unsung tail sits at ~0.55 while the sung run reaches full;
+  rows *above* the active line (already sung) sit slightly darker than the ones below, so
+  the page leans forward toward what is coming.
+- **A light depth of field.** Rows further from the active line soften by a fraction of a
+  pixel per step, deliberately gentler than the reference so the type stays readable at
+  17.5 px.
+
+All of it runs off the same clock as the rest of the app and is bypassed when
+`EnableAnimations` is off. The full mapping - every constant, what was adopted, what was
+adapted and why - is in [`docs/LYRICS.md`](docs/LYRICS.md).
+
 ### Nudging the timing
 
 The lyric clock is anchored to Spotify's media timeline. Windows only refreshes those
@@ -422,6 +443,7 @@ FloatIsland/
   tools/make-banner.ps1        builds docs/banner.png for the README
   tools/sign.ps1               Authenticode-signs the binaries (dev / PFX / thumbprint)
   docs/                        screenshots and banner used by this README
+  docs/LYRICS.md               how the lyrics engine works (Spicy Lyrics as the reference)
   install.ps1                  publish + create shortcuts (from source)
   Shortcuts.ps1                create shortcuts next to a release build
   app.manifest                 per-monitor-v2 DPI, Windows 11
@@ -499,15 +521,18 @@ Measured on a Ryzen 7 7435HS (16 threads), .NET 10 Release x64, 125 % scaling.
 | State | CPU | Notes |
 |---|---|---|
 | Hidden (paused / stopped) | **~0 %** of one core | the render timer drops to a 5 Hz poll and no frame is blitted |
-| Visible, playing | **~5 % of one core** (≈0.3 % of the whole CPU) | 60 fps, mascot + karaoke sweep + EQ animating |
-| Per frame, measured | 0.35 ms collapsed, 0.83 ms player, 0.87 ms lyrics | `--skia-bench` |
+| Visible, playing | **~2-7 % of one core** (≈0.2-0.5 % of the whole CPU) | 60 fps; the collapsed pill is ~2 %, the lyrics page ~6.4 % |
+| Per frame, measured | 0.33 ms collapsed, 0.74 ms player, 1.07 ms lyrics | `--skia-bench` |
 
 Working set ~77-110 MB, private ~20-40 MB, 15-30 threads. The surface is a single
 900x300 bitmap pushed with `UpdateLayeredWindow` (≈1.1 MB per frame at 60 fps); it grows
 with `uiScale`.
 
 The renderer caches its paints, gradient shaders and glows; creating them per frame cost
-about 2x more. `--skia-bench [frames]` reports the numbers above on your machine.
+about 2x more. `--skia-bench [frames]` reports the numbers above on your machine. The
+active-line karaoke sweep is the one part that must build fresh shaders each frame - a
+sweep gradient that follows the playhead and a blurred bloom whose radius rides the line -
+and it costs ~0.2 ms on the lyrics page, which is why that page is the most expensive.
 
 Disk: the framework-dependent zip is ~11 MB, the self-contained one ~46 MB
 (`FloatIsland.Setup.exe`, which carries the same self-contained build, is ~86 MB). The .NET

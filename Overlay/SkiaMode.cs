@@ -38,7 +38,7 @@ internal static class SkiaMode
     private static readonly List<TimeSpan> Times = new();
     private static int _index = -1;
     private static float _scroll, _scrollVel;
-    private static float _lyricsReveal, _lineFade = 1f;
+    private static float _lyricsReveal, _lineFade = 1f, _lineGlow, _lineGlowVel;
     private static int _lastIndex = -1;
     private static TimeSpan _pos, _durationTs;
     private static long _posStamp;
@@ -506,6 +506,12 @@ internal static class SkiaMode
         if (_index != _lastIndex) { _lastIndex = _index; _lineFade = 0f; }
         _lineFade = Math.Min(1f, _lineFade + dt / 0.28f);
         f.LineFade = _lineFade;
+
+        // Spicy-style line glow: a spring bloom on the active row, armed only while the lyrics
+        // page is up with something playing, so it cannot hang after a pause or page exit.
+        Step(_surface == Surface.Lyrics && _index >= 0 && _playing ? _lineFade : 0f,
+            ref _lineGlow, ref _lineGlowVel, dt);
+        f.LineGlow = _lineGlow;
 
         // body targets + spring
         float targetW = _surface == Surface.Collapsed ? _renderer.CollapsedWidthPx(f.Line, s)
@@ -1107,6 +1113,7 @@ internal static class SkiaMode
         _lyricsKind = LyricsKind.None; _lyricsLoading = false;
         _plainLyrics = ""; _lyricsStatus = "";
         _index = -1; _lastIndex = -1; _scroll = 0; _scrollVel = 0;
+        _lineGlow = 0; _lineGlowVel = 0;
         if (_cover != null) Retired.Add(_cover);
         _cover = null;
         _tint = new SKColor(8, 9, 11); _hasTint = false;
@@ -1234,6 +1241,7 @@ internal static class SkiaMode
             Lines = Enumerable.Range(0, 45).Select(i => "lyric line number " + i).ToList(),
             LyricIndex = 20, HasLyrics = true, Playing = true, Progress = 0.42,
             Elapsed = "01:12", Duration = "03:49", LyricsReveal = 1f, LineFade = 1f,
+            LineGlow = 0.8f,
             DotsActive = 1, Hover = 1,
             MenuLabels = new[] { "Music", "Lyrics", "Output: Speakers", "Startup: Off", "Hide: On", "Settings", "Collapse", "Exit" },
         };
@@ -1416,6 +1424,7 @@ internal static class SkiaMode
         f.Line = shortLine;
 
         f.Karaoke = 0.72f;
+        f.LineGlow = 0.75f;
         ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu", f);
@@ -1437,7 +1446,9 @@ internal static class SkiaMode
 
         // proof that the lyric page reveal animates (staggered rows + active-line fade)
         f.Surface = Surface.Lyrics; f.TintAmount = 0f; f.WashAlpha = 0f;
-        Log.Info($"[shot] lyrics reveal pixels: full={LyricPixels(r, s, f, 1f, 1f)} mid={LyricPixels(r, s, f, 0.35f, 0.2f)}");
+        var (sungFull, tailFull) = LyricPixels(r, s, f, 1f, 1f);
+        var (sungMid, _) = LyricPixels(r, s, f, 0.35f, 0.2f);
+        Log.Info($"[shot] lyrics sweep pixels: sung full={sungFull} tail full={tailFull} sung mid={sungMid}");
 
         // proof that the show/hide fade dims the whole frame
         f.Surface = Surface.Music;
@@ -1455,7 +1466,7 @@ internal static class SkiaMode
         return bmp.GetPixel(w / 2, (int)(90 * s)).Alpha;
     }
 
-    private static int LyricPixels(IslandRenderer r, float s, IslandFrame f, float reveal, float lineFade)
+    private static (int sung, int tail) LyricPixels(IslandRenderer r, float s, IslandFrame f, float reveal, float lineFade)
     {
         f.LyricsReveal = reveal; f.LineFade = lineFade;
         int w = (int)(WinW * s), h = (int)(WinH * s);
@@ -1464,14 +1475,18 @@ internal static class SkiaMode
         r.Render(surface.Canvas, w, h, s, f, new IslandLayout(),
             new IslandMorph { BodyW = 576 * s, BodyH = 176 * s, Radius = 32 * s, Flare = 28 * s, Alpha = 1f });
         using var bmp = SKBitmap.FromImage(surface.Snapshot());
-        int n = 0;
+        // The island body is opaque, so the text alpha shows up as blended luminance, not as
+        // pixel alpha. "Sung" is the near-white run; "tail" is the unsung remainder at ~0.55.
+        int sung = 0, tail = 0;
         for (int y = 20; y < 200; y++)
             for (int x = 470; x < 800; x++)
             {
                 var p = bmp.GetPixel(x, y);
-                if (p.Alpha > 250 && p.Red > 30) n++;
+                if (p.Alpha < 250) continue;
+                if (p.Red > 230 && p.Green > 230) sung++;
+                else if (p.Red is > 110 and < 180) tail++;
             }
-        return n;
+        return (sung, tail);
     }
 
     private static void ProofTint(IslandRenderer r, string dir, float s, IslandFrame f, SKColor tint, string name)

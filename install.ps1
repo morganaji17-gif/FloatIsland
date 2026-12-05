@@ -26,14 +26,14 @@ function New-S_Alias($path, $arguments) {
     Write-Host "shortcut: $path"
 }
 
-New-S_Alias "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Float Island.lnk" '--skia'
-New-S_Alias (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Float Island.lnk') '--skia'
+New-S_Alias "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Float Island.lnk" ''
+New-S_Alias (Join-Path ([Environment]::GetFolderPath('Desktop')) 'Float Island.lnk') ''
 
 if ($Startup) {
     $run = Join-Path ([Environment]::GetFolderPath('Startup')) 'Float Island.lnk'
-    New-S_Alias $run '--skia'
+    New-S_Alias $run ''
 }
 
 Write-Host ""
-Write-Host "Done. Launch from the Start Menu / Desktop shortcut (runs the Skia renderer)."
+Write-Host "Done. Launch from the Start Menu / Desktop shortcut (the overlay is the default)."
 Write-Host "For the WPF renderer instead, run: `"$exe`""

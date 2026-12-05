@@ -18,7 +18,7 @@ labels: bug
 
 - Windows version / build:
 - .NET:
-- Renderer: `--skia` or default (WPF)
+- Renderer: overlay (default) / `--skia-shot` offline sample
 - Spotify playing or paused:
 
 **Diagnostics**

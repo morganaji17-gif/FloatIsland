@@ -47,6 +47,9 @@ internal sealed class IslandFrame
     public float LyricsReveal = 1f;
     /// <summary>0----1 fade used to light up the newly active lyric line.</summary>
     public float LineFade = 1f;
+    /// <summary>0----1 spring bloom riding the active line's karaoke progress. Peaks at the
+    /// line midpoint (Spicy Lyrics' line-glow curve, `sin(pi*p)`).</summary>
+    public float LineGlow;
     public int Hover = -1;                // 0 prev, 1 play, 2 next, 3 lyrics, 4 collapse
     public int MenuHover = -1;
     public string[] MenuLabels = { "Settings", "Hide island", "Exit" };
@@ -302,7 +305,6 @@ internal sealed class IslandRenderer : IDisposable
         float lx = dx + 24 * s, lw = right - 18 * s - lx;
         c.Save();
         c.ClipRect(new SKRect(lx - 14 * s, ctop, lx + lw, bottom - pad));
-        var lyStyle = P(_bold, 17.5f * s, White);
         float rowH = 31 * s, midY = ctop + (H - 2 * pad) / 2f;
         var slide = (1f - Math.Clamp(f.LyricsReveal, 0f, 1f)) * 14 * s;   // rows slide in from the right
         var accent = AccentOf(f);
@@ -329,15 +331,45 @@ internal sealed class IslandRenderer : IDisposable
             if (reveal <= 0.01f) continue;
 
             float y = midY + d * rowH - f.LyricScroll + 7 * s;
-            byte baseA = d == 0 ? (byte)255 : Math.Abs(d) == 1 ? (byte)158 : Math.Abs(d) == 2 ? (byte)110 : (byte)70;
-            // the newly active line brightens from the dim value over a short fade
-            if (d == 0) baseA = (byte)(158 + (255 - 158) * Math.Clamp(f.LineFade, 0f, 1f));
-            byte a = (byte)(baseA * reveal);
-            lyStyle.Color = new SKColor(255, 255, 255, a);
-            c.DrawText(Clip(f.Lines[i], lyStyle, lw), lx + slide * (1 - reveal), y, lyStyle);
+            string row = Clip(f.Lines[i], P(_bold, 17.5f * s, White), lw);
+            float rx = lx + slide * (1 - reveal);
+
+            if (d == 0)
+            {
+                // Spicy's state alpha: the unsung tail sits near 0.55 while the sung run climbs
+                // to full as the line fades in. That gap is what makes the sweep read as progress.
+                float lit = 0.55f + 0.45f * Math.Clamp(f.LineFade, 0f, 1f);
+                byte unsungA = (byte)(255 * 0.55f * reveal);
+                byte sungA = (byte)(255 * lit * reveal);
+                KaraokeLine(c, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
+                    f.TintAmount > 0.05f, s, 17.5f * s);
+            }
+            else
+            {
+                // Depth of field: rows further from the active line soften a little, and a row
+                // already sung (above) sits darker than one still coming (below) - the page
+                // leans forward without ever out-shining the active line.
+                float depth = Math.Abs(d) == 1 ? 0.62f : Math.Abs(d) == 2 ? 0.43f : 0.27f;
+                if (d < 0) depth *= 0.82f;
+                byte a = (byte)(255 * depth * reveal);
+                if (a == 0) continue;
+
+                using var far = new SKPaint
+                {
+                    IsAntialias = true, Typeface = _bold, TextSize = 17.5f * s,
+                    Color = new SKColor(255, 255, 255, a)
+                };
+                int steps = Math.Abs(d) - 1;
+                if (steps > 0) far.ImageFilter = SKImageFilter.CreateBlur(0.7f * steps * s, 0.7f * steps * s);
+                c.DrawText(row, rx, y, far);
+            }
 
             if (d == 0 && reveal > 0.5f)
             {
+                if (f.LineGlow > 0.02f)
+                    Glow(c, lx - 10 * s, y - 5 * s, 22 * s,
+                        f.TintAmount > 0.05f ? accent : new SKColor(255, 255, 255),
+                        0.35f * f.LineGlow, s);
                 byte aa = (byte)(200 * reveal * Math.Clamp(f.LineFade, 0f, 1f));
                 using var mark = new SKPaint
                 {
@@ -773,6 +805,63 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         c.ClipRect(new SKRect(x, baseY - size * 1.4f, x + reveal + 3f, baseY + size * 0.5f));
         var bright = P(tf, size, White);
         c.DrawText(t, x, baseY, bright);
+        c.Restore();
+    }
+
+    /// <summary>Spicy Lyrics' line-glow curve is the spline (0,0)(0.5,1)(1,0) - zero at the line
+    /// start, peak at the midpoint, zero at the end. <c>sin(pi*p)</c> hits all three exactly, so
+    /// the whole envelope is one call.</summary>
+    internal static float LineGlowAt(float p) => MathF.Sin(MathF.PI * Math.Clamp(p, 0f, 1f));
+
+    /// <summary>The active lyric row: a soft-edged karaoke sweep - an unsung tail at the row's
+    /// base alpha, a bright sung run with a gradient leading edge, and a spring-driven bloom that
+    /// peaks at the line's midpoint.</summary>
+    private void KaraokeLine(SKCanvas c, string text, float x, float baseY, byte unsungA, byte sungA,
+        float karaoke, float glow, SKColor accent, bool tinted, float s, float size)
+    {
+        if (string.IsNullOrEmpty(text)) return;
+
+        var probe = P(_bold, size, White);
+        float w = probe.MeasureText(text);
+
+        float g = Math.Clamp(glow, 0f, 1f);
+        if (g > 0.01f)
+        {
+            // Spicy emits `shadowBlur = 4 + 8g` px at `shadowAlpha = g * 50%`; Skia wants a
+            // sigma, so the px blur is halved. The bloom is drawn behind the full line.
+            float sigma = (4f + 8f * g) * 0.5f * s;
+            using var bloom = new SKPaint
+            {
+                IsAntialias = true, Typeface = _bold, TextSize = size,
+                Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
+                ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
+            };
+            c.DrawText(text, x, baseY, bloom);
+        }
+
+        // unsung remainder
+        using (var dim = new SKPaint
+        {
+            IsAntialias = true, Typeface = _bold, TextSize = size,
+            Color = new SKColor(255, 255, 255, unsungA)
+        })
+            c.DrawText(text, x, baseY, dim);
+
+        float revealW = Math.Clamp(karaoke, 0f, 1f) * w;
+        if (revealW <= 0.5f) return;
+
+        // Soft leading edge: full brightness left of the band, easing to the unsung alpha at the
+        // sweep head. Spicy gives each *word* a 20% band; mapped onto a line it is clamped small.
+        float band = Math.Clamp(w * 0.10f, size * 0.5f, size * 2.6f);
+        using var sung = new SKPaint { IsAntialias = true, Typeface = _bold, TextSize = size };
+        sung.Shader = SKShader.CreateLinearGradient(
+            new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
+            new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
+            new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+
+        c.Save();
+        c.ClipRect(new SKRect(x, baseY - size * 1.6f, x + revealW, baseY + size * 0.7f));
+        c.DrawText(text, x, baseY, sung);
         c.Restore();
     }
 

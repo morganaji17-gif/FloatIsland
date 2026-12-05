@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.2.9
+
+- **The lyrics page animates like a proper karaoke view.** The active line now lights up
+  with a soft-edged sweep instead of a hard cut, a glow that peaks halfway through the line
+  and fades out by the end of it, and a page that is graded by depth rather than by
+  brightness: the sung run is full, the unsung tail sits just above half, and the rows
+  above the active line sit slightly darker than the ones below so the page leans forward
+  toward what is coming. Distant rows also soften a little. The motion language is ported
+  from **Spicy Lyrics** (the Spicetify lyrics extension), constants and all - it costs
+  ~0.2 ms on the lyrics page (1.07 ms/frame at 125 % scaling) and is skipped entirely when
+  animations are off.
+- **Docs:** [`docs/LYRICS.md`](docs/LYRICS.md) writes down the whole mapping - every
+  spring, spline and alpha from the reference, what was adopted, what was adapted and why,
+  plus the honest limitation: LRC has no word-level timing, so word-by-word motion has to
+  be estimated until a word-timed provider lands.
+- **Diagnostics:** the lyrics render sample now measures the sweep itself - lit pixels
+  versus unsung-tail pixels - instead of counting background pixels, so a regression in
+  the lyric page shows up as a number in `--skia-shot`.
+
 ## 2.2.8
 
 - **Fix: taking an update no longer resets your settings.** The installer now knows a fresh
