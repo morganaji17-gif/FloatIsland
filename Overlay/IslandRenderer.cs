@@ -53,6 +53,9 @@ internal sealed class IslandFrame
     /// <summary>Word placement for the active line, as 0..1 fractions of that line's window.
     /// Empty means "draw the line as one sweep".</summary>
     public List<LyricWordSpan> Words = new();
+    /// <summary>0..1 phase of the word currently being sung. Normally identical to Karaoke; the
+    /// renderer accepts a separate value so word paths can use a finer time window in future.</summary>
+    public float WordKaraoke;
     /// <summary>1 while the active line is finished and a long gap runs to the next one - the
     /// slot that would hold the next line shows breathing dots instead.</summary>
     public float Interlude;
@@ -547,8 +550,18 @@ internal sealed class IslandRenderer : IDisposable
         c.DrawText(label, bx1 + 14 * s, Baseline(pct, cy), pct);
     }
 
-    /// <summary>Settings body height (in DIP): sliders, accent, lyric source, monitor, and Back.</summary>
-    public static float SettingsHeightPx(bool lyricsSourceExpanded = false) => lyricsSourceExpanded ? 292f : 264f;
+    /// <summary>How far the monitor stepper and the Back row drop when the 5-row lyric-source list
+    /// is open. The list is 5 x 22 DIP and sits between the lyrics row and the stepper, so the
+    /// stepper offset and the body height move by the same amount - <see cref="SettingsHeightPx"/>
+    /// grows with it and the overlay window is resized to match, or Back is clipped.</summary>
+    internal const float SettingsSourceListShift = 106f;
+
+    /// <summary>Settings body height (in DIP): title + version pill, two slider rows, the accent
+    /// strip, the lyrics row, the monitor stepper, and Back. The closed body is 264; opening the
+    /// source list pushes everything below the lyrics row down by
+    /// <see cref="SettingsSourceListShift"/>, so the body has to grow with it.</summary>
+    public static float SettingsHeightPx(bool lyricsSourceExpanded = false)
+        => 264f + (lyricsSourceExpanded ? SettingsSourceListShift : 0f);
 
     // ---- SETTINGS (316 x SettingsHeightPx)
     private void DrawSettings(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
@@ -637,7 +650,7 @@ internal sealed class IslandRenderer : IDisposable
 
         if (f.LyricsSourceExpanded)
         {
-            var sources = (LyricsSource[])Enum.GetValues(typeof(LyricsSource));
+            var sources = LyricsSourceOrder;
             float optionY = sourceY + 24 * s, optionH = 22 * s;
             hit.SettingsLyricsOptions = new SKRect[sources.Length];
             for (int i = 0; i < sources.Length; i++)
@@ -653,8 +666,8 @@ internal sealed class IslandRenderer : IDisposable
         }
         else hit.SettingsLyricsOptions = Array.Empty<SKRect>();
 
-        // monitor stepper
-        float my = sourceY + (f.LyricsSourceExpanded ? 114 : 30) * s;
+        // monitor stepper - drops clear of the option list when it is open (5 rows of 22)
+        float my = sourceY + (f.LyricsSourceExpanded ? 30 + SettingsSourceListShift : 30) * s;
         float mcy = my + 8 * s;
         c.DrawText("Monitor", ix0, Baseline(label, mcy), label);
         float plusX = ix1 - 10 * s, minusX = ix1 - 96 * s;
@@ -718,11 +731,19 @@ internal sealed class IslandRenderer : IDisposable
 
     internal static string LyricsStatusText(LyricsKind kind, bool loading) => LyricsPresentation.StatusText(kind, loading);
 
+    /// <summary>Menu order for the lyric-source list: the everyday choices first, "Off" last. The
+    /// enum's own order is a persistence detail and deliberately says nothing about the UI.</summary>
+    internal static readonly LyricsSource[] LyricsSourceOrder =
+    {
+        LyricsSource.Auto, LyricsSource.Local, LyricsSource.Ttml, LyricsSource.Lrclib, LyricsSource.None,
+    };
+
     internal static string LyricsSourceLabel(LyricsSource source) => source switch
     {
         LyricsSource.Auto => "Auto",
         LyricsSource.Lrclib => "LRCLIB",
         LyricsSource.Local => "Local",
+        LyricsSource.Ttml => "TTML",
         LyricsSource.None => "Off",
         _ => "Auto",
     };
@@ -868,7 +889,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float ww = probe.MeasureText(wd.Text);
             if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
             if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
-            DrawWord(c, f, wd, cx, baseY, ww, karaoke, unsungA, sungA, accent, tinted, s, size);
+            DrawWord(c, f, wd, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size);
             cx += ww + space;
         }
         if (clipped)

@@ -20,8 +20,8 @@
 </p>
 
 Float Island hangs from the top centre of the screen and stays out of the way. It reads
-Spotify's media session through Windows SMTC, fetches synced lyrics from LRCLIB (or your
-own `.lrc` files), and paints a compact player that morphs between a one-line pill, a
+Spotify's media session through Windows SMTC, fetches word-timed lyrics from AMLL TTML when
+available (or synced lyrics from LRCLIB and local files), and paints a compact player that morphs between a one-line pill, a
 full player, a karaoke lyrics page, a quick menu and a settings surface - all inside one
 continuous shape.
 
@@ -31,9 +31,9 @@ continuous shape.
   lower corners, flush against the display. No title bar, no frame, no taskbar entry,
   and it never steals focus.
 - **Spotify only** - Chrome, VLC, YouTube and everything else are ignored.
-- **Synced lyrics** - LRCLIB (free, no API key) and/or a local folder of `.lrc` files,
-  with a word-by-word karaoke sweep (real word timings when the sheet has them, a
-  character-weighted estimate when it does not) and breathing dots through a long break.
+- **Synced lyrics** - AMLL TTML (real word timings when the community catalog has a match),
+  LRCLIB (free, no API key) and/or local `.ttml` / `.lrc` files, with a word-by-word karaoke
+  sweep and breathing dots through a long break.
 - **Album tint** - the body follows the dominant colour of the cover art, with a soft
   coloured halo, a tinted progress bar and a matching menu accent.
 - **Real audio-reactive input** - Windows **process loopback capture** isolates Spotify's
@@ -318,7 +318,7 @@ an error - you just get no balloon.
 | Expanded | MUSIC | 432 x 176 | click the island | cover, title, artist, current lyric, seek, prev / play / next, lyric toggle, mascot |
 | Expanded | LYRICS | 576 x 176 | click the lyric toggle | two columns: cover/title/seek/controls left, divider, scrolling lyrics right |
 | Menu | MENU | 316 x 198-232 | right-click the island, or the tray icon | Music / Lyrics / Lyrics sync / Output: `<device>` / Launch at startup / Hide when stopped / Hide when fullscreen / Media hotkeys / Settings / Collapse / Exit |
-| Settings | SETTINGS | 316 x 232 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, a monitor stepper, Back |
+| Settings | SETTINGS | 316 x 264-370 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, a lyrics-source picker, a monitor stepper, Back |
 | Volume | VOLUME | 236 x 44 | change the system volume | speaker icon, level bar, percentage; auto-dismisses after 1.6 s |
 
 - The expanded panel collapses again ~1.5 s after the pointer leaves. The menu and the
@@ -327,18 +327,29 @@ an error - you just get no balloon.
   disappearing instantly. It peeks for ~4.5 s on launch so you can see it exists.
 - Only the island body is clickable: the rest of the overlay surface is click-through, so
   it never swallows clicks meant for the desktop underneath.
+- The overlay window is 720 x 240 DIP, and it grows downward for surfaces taller than that:
+  the Settings body is 264 DIP, and 370 with the lyrics-source list open, so the monitor
+  stepper and **Back** row stay inside the window instead of being clipped off the bottom.
+  The grown area carries alpha 0, so it is still click-through.
 - The menu switches are the settings themselves - click a row to toggle it in place. The
   sliders on the Settings surface are drag-to-set.
 - Launching the app while it is already running asks the existing island to show.
 
 ## Lyrics
 
-Providers live behind `ILyricsProvider` (`Services/LyricsService.cs`):
+Providers live behind `ILyricsProvider` (`Services/LyricsService.cs`); **Auto** tries local
+files, the exact-word AMLL TTML database, then LRCLIB. The Settings lyrics-source picker also
+has an explicit **TTML** option if you want to test or prefer that catalog.
 
 - **`LrclibProvider`** - `https://lrclib.net` search, duration/artist-aware best match,
   `instrumental` flag honouring, LRC parsing (multi-timestamp lines, cs/ms/tenths).
-- **`LocalLrcProvider`** - scans a folder for `.lrc` (synced) and `.txt` (plain) files,
-  matching `Artist`/`Title` in the filename.
+- **`AmllTtmlProvider`** - matches a Spotify ID first when available, otherwise searches the
+  community AMLL TTML database by song title + artist; caches the catalogs for a week, then
+  fetches the matching word-timed sheet. TTML word starts, ends and line ends are exact source
+  timestamps; translations, romanisation and backing vocals are excluded from the lead sweep.
+- **`LocalLrcProvider`** - scans a folder for `.ttml`, `.lrc` (synced) and `.txt` (plain) files,
+  matching `Artist`/`Title` in the filename. A matching TTML wins over LRC because it has exact
+  word timing.
 
 Fallbacks are explicit and never fake: *Loading lyrics...*, *Instrumental track*,
 *No lyrics found for this track*, *Lyrics (not synchronized)*.
@@ -350,14 +361,15 @@ renderer has been reverse-engineered in the open. The pieces that carry the look
 
 - **A soft-edged karaoke sweep, word by word.** Every word ends its sung run on a gradient
   band, not a vertical cut, so the light travels along the line - and it travels *per word*,
-  not per line. Enhanced LRC (`[00:12.00]<00:12.00>Hello <00:12.60>world`) supplies real word
-  starts; a plain sheet gets a character-weighted estimate, whose error the docs name.
+  not per line. The AMLL TTML database supplies real word starts **and ends** where it has a
+  sheet; enhanced LRC (`[00:12.00]<00:12.00>Hello <00:12.60>world`) supplies real starts;
+  plain LRC gets a character-weighted estimate, whose error the docs name.
 - **A bloom that peaks mid-word.** The word in flight lifts `1.5*sin(pi*p)` px and blooms at
   `sigma = 0.16*size`; the whole row's glow follows `sin(pi*p)` too - zero at the line start,
   maximum halfway, zero at the end - so it never sits lit after the line is over.
-- **A line window, not a line gap.** LRC gives a line's start and nothing else, so the end is
-  estimated (`420 ms + 110 ms per character`, clamped to the gap). That is what stops a line
-  crawling across a 30-second break.
+- **A line window, not a line gap.** TTML gives the real line end; LRC gives a line's start
+  and nothing else, so the end is estimated (`420 ms + 110 ms per character`, clamped to the
+  gap). Either way, the sweep no longer crawls across a 30-second break.
 - **Breathing dots through an interlude.** When the active line is done and the next one is
   more than 3 s away, the slot that will hold it shows three dots instead.
 - **State, not contrast.** The unsung tail sits at ~0.55 while the sung run reaches full;
@@ -539,7 +551,7 @@ Measured on a Ryzen 7 7435HS (16 threads), .NET 10 Release x64, 125 % scaling.
 |---|---|---|
 | Hidden (paused / stopped) | **~0 %** of one core | the render timer drops to a 5 Hz poll and no frame is blitted |
 | Visible, playing | **~2-7 % of one core** (≈0.2-0.5 % of the whole CPU) | 60 fps; the collapsed pill is ~2 %, the lyrics page ~7 % |
-| Per frame, measured | 0.35 ms collapsed, 0.77 ms player, 1.20 ms lyrics | `--skia-bench` |
+| Per frame, measured | 0.35 ms collapsed, 0.77 ms player, 1.20 ms lyrics (word paint) | `--skia-bench`; TTML fetch is async, off-frame |
 
 Working set ~77-110 MB, private ~20-40 MB, 15-30 threads. The surface is a single
 900x300 bitmap pushed with `UpdateLayeredWindow` (≈1.1 MB per frame at 60 fps); it grows

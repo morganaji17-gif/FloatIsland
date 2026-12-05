@@ -36,8 +36,10 @@ internal static class SkiaMode
     private static string _elapsed = "--:--", _duration = "--:--";
     private static readonly List<string> Lines = new();
     private static readonly List<TimeSpan> Times = new();
-    /// <summary>Inline word timestamps per line (enhanced LRC), null where the sheet had none.</summary>
+    /// <summary>Inline word timestamps per line (enhanced LRC, TTML), null where the sheet had none.</summary>
     private static readonly List<IReadOnlyList<LrcWord>?> LineWords = new();
+    /// <summary>Where each line stops sounding, when the sheet states it (TTML only).</summary>
+    private static readonly List<TimeSpan?> LineEnds = new();
     private static int _index = -1;
     private static float _scroll, _scrollVel;
     /// <summary>Word layout for the active lyric line, plus the index it was built for so a
@@ -195,7 +197,7 @@ internal static class SkiaMode
         _monCount = OverlayWindow.MonitorCount();
         _window.WindowAlpha = (byte)Math.Round(255 * Math.Clamp(Settings.Current.Opacity, 0.4, 1.0));
         if (Math.Abs(Settings.Current.UiScale - 1.0) > 0.001)
-            _window.Resize(WinW * Settings.Current.UiScale, WinH * Settings.Current.UiScale);
+            _window.Resize(WinW * Settings.Current.UiScale, WindowHeightDip() * Settings.Current.UiScale);
         if (Settings.Current.MonitorIndex >= 0)
             _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
 
@@ -527,6 +529,7 @@ internal static class SkiaMode
         f.Words = WordSpans;
         f.Interlude = InterludeRunning() ? 1f : 0f;
         f.Animate = Settings.Current.EnableAnimations;
+        f.WordKaraoke = WordKaraokeProgress();
 
         // body targets + spring
         float targetW = _surface == Surface.Collapsed ? _renderer.CollapsedWidthPx(f.Line, s)
@@ -581,6 +584,10 @@ internal static class SkiaMode
         f.Accent = Settings.Current.Accent;
         f.AccentOverride = Settings.Current.Accent == AccentMode.Album
             ? null : IslandRenderer.AccentColorFor(Settings.Current.Accent);
+
+        // The window has to cover the body about to be drawn, plus a body still springing out of
+        // a taller surface - see FitWindowHeight.
+        FitWindowHeight(s, _mh, targetH);
 
         var morph = new IslandMorph
         {
@@ -655,15 +662,21 @@ internal static class SkiaMode
         return _durationTs > TimeSpan.Zero && pos > _durationTs ? _durationTs : pos;
     }
 
-    /// <summary>The window the active line is sung over: its start, and an estimated end that is
-    /// never allowed to run to the next line. The gap that is left over is the interlude.</summary>
+    /// <summary>The window the active line is sung over: its start, and its end - stated by a
+    /// word-timed sheet (TTML), estimated from the character count otherwise, and in both cases
+    /// never allowed to run into the next line. Whatever gap is left over is the interlude.</summary>
     private static (TimeSpan Start, TimeSpan End) LineWindow()
     {
         if (_index < 0 || _index >= Lines.Count || _index >= Times.Count) return (TimeSpan.Zero, TimeSpan.Zero);
         var start = Times[_index];
         var next = _index + 1 < Times.Count ? Times[_index + 1] : _durationTs;
-        var lastWord = _index < LineWords.Count && LineWords[_index] is { Count: > 0 } w ? w[^1].Time : (TimeSpan?)null;
-        return (start, LrclibProvider.WritableEnd(start, next, Lines[_index], lastWord));
+
+        var words = _index < LineWords.Count ? LineWords[_index] : null;
+        var lastWord = words is { Count: > 0 } ws ? ws[^1] : null;
+        var lineEnd = _index < LineEnds.Count ? LineEnds[_index] : null;
+        var knownEnd = lineEnd ?? lastWord?.End;
+
+        return (start, LrclibProvider.WritableEnd(start, next, Lines[_index], knownEnd, lastWord?.Time));
     }
 
     private static void RebuildWordSpans()
@@ -675,7 +688,35 @@ internal static class SkiaMode
         WordSpans.Clear();
         if (_index < 0 || _index >= Lines.Count || end <= start) return;
         WordSpans.AddRange(LrclibProvider.WordSpans(
-            new LrcLine(start, Lines[_index], _index < LineWords.Count ? LineWords[_index] : null), start, end));
+            new LrcLine(start, Lines[_index], _index < LineWords.Count ? LineWords[_index] : null,
+                        _index < LineEnds.Count ? LineEnds[_index] : null), start, end));
+    }
+
+    /// <summary>One normalized playhead per word. In TTML, the spoken word includes its own
+    /// stated end, so a held note remains fully lit until the voice lets go; LRC words end at the
+    /// next word's start and estimated words keep the line's evenly distributed fallback.</summary>
+    private static float WordKaraokeProgress()
+    {
+        if (_index < 0 || _index >= Lines.Count || !_playing || WordSpans.Count == 0) return KaraokeProgress();
+        var pos = LivePosition();
+        var (lineStart, lineEnd) = LineWindow();
+        double lineMs = Math.Max(1, (lineEnd - lineStart).TotalMilliseconds);
+        double elapsed = (pos - lineStart).TotalMilliseconds;
+
+        for (int i = 0; i < WordSpans.Count; i++)
+        {
+            var span = WordSpans[i];
+            double wordStart = span.From * lineMs;
+            double wordEnd = span.To * lineMs;
+            if (elapsed < wordStart) return Math.Clamp(span.From, 0f, 1f);
+            if (elapsed <= wordEnd || i == WordSpans.Count - 1)
+            {
+                if (wordEnd <= wordStart) return Math.Clamp(span.To, 0f, 1f);
+                return (float)Math.Clamp(span.From + (elapsed - wordStart) / (wordEnd - wordStart) *
+                                         (span.To - span.From), 0, 1);
+            }
+        }
+        return 1f;
     }
 
     /// <summary>True once the active line has finished sounding and a real gap runs to the next
@@ -942,10 +983,10 @@ internal static class SkiaMode
             return;
         }
         if (_lyricsSourceExpanded)
-            for (int i = 0; i < _hit.SettingsLyricsOptions.Length; i++)
+            for (int i = 0; i < _hit.SettingsLyricsOptions.Length && i < IslandRenderer.LyricsSourceOrder.Length; i++)
                 if (Inside(_hit.SettingsLyricsOptions[i], x, y))
                 {
-                    Settings.Current.LyricsSource = (LyricsSource)i;
+                    Settings.Current.LyricsSource = IslandRenderer.LyricsSourceOrder[i];
                     Settings.Save();
                     _lyricsSourceExpanded = false;
                     Log.Info($"[skia] lyrics source {Settings.Current.LyricsSource}");
@@ -996,7 +1037,7 @@ internal static class SkiaMode
             double k = Math.Round((0.8 + v * 0.6) / 0.05) * 0.05;
             if (Math.Abs(k - Settings.Current.UiScale) < 0.001) return;
             Settings.Current.UiScale = k;
-            _window.Resize(WinW * k, WinH * k);
+            _window.Resize(WinW * k, WindowHeightDip() * k);
             Log.Info($"[skia] ui scale {k:0.00}");
         }
         else if (_dragOpacity)
@@ -1038,6 +1079,32 @@ internal static class SkiaMode
         _surface = s;
         _scroll = 0; _scrollVel = 0;
         _leftAt = Environment.TickCount64;
+    }
+
+    /// <summary>DIP height the layered window has to expose for a surface. Everything fits the
+    /// standard <see cref="WinH"/> except Settings, whose body is 264 closed and
+    /// <see cref="IslandRenderer.SettingsHeightPx"/>(true) with the lyric-source list open.</summary>
+    internal static double WindowHeightDipFor(Surface surface, bool lyricsSourceExpanded) =>
+        surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(lyricsSourceExpanded) : WinH;
+
+    private static double WindowHeightDip() => WindowHeightDipFor(_surface, _lyricsSourceExpanded);
+
+    /// <summary>Fits the layered window to the body about to be drawn. The island hangs from the
+    /// window's top edge, so a surface taller than the window is clipped from the bottom - which
+    /// is exactly what the Settings monitor stepper and Back row would hit at 240 DIP. Growth is
+    /// immediate (the new surface's rows have to be drawable and clickable in their first frame);
+    /// shrinking waits for the spring to settle, so leaving Settings neither clips the shrinking
+    /// body nor re-creates the DIB on every frame of the transition. The extra area carries alpha
+    /// 0, so it stays click-through and never swallows desktop clicks.</summary>
+    private static void FitWindowHeight(float s, float bodyPx, float targetBodyPx)
+    {
+        if (_window is null) return;
+        double want = Math.Max(WindowHeightDip(), bodyPx / s);   // DIP
+        double have = _window.Height / (double)s;                // px -> DIP
+        bool settled = Math.Abs(bodyPx - targetBodyPx) < 0.75f;
+        if (want <= have + 0.5 && !(settled && want < have - 0.5)) return;
+        double k = Settings.Current.UiScale;
+        _window.Resize(WinW * k, want * k);
     }
 
     // ────────────────────────────────────────────────────────────────── smtc/lyrics
@@ -1155,7 +1222,7 @@ internal static class SkiaMode
     /// <summary>Clears track-specific state. The frame thread owns disposal of retired covers.</summary>
     private static void ClearTrackDetailsLocked()
     {
-        Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
+        Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
         _lyricsKind = LyricsKind.None; _lyricsLoading = false;
         _plainLyrics = ""; _lyricsStatus = "";
         _index = -1; _lastIndex = -1; _scroll = 0; _scrollVel = 0;
@@ -1192,7 +1259,7 @@ internal static class SkiaMode
         lock (Gate)
         {
             if (generation != _trackGeneration) return;
-            Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
+            Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
             _lyricsKind = LyricsKind.None; _lyricsLoading = true;
             _plainLyrics = ""; _lyricsStatus = "";
         }
@@ -1200,7 +1267,7 @@ internal static class SkiaMode
         LyricsResult result;
         try
         {
-            var q = new LyricsQuery(t.Title, t.Artist, t.Album, t.Duration);
+            var q = new LyricsQuery(t.Title, t.Artist, t.Album, t.Duration, t.SpotifyId);
             result = await Lyrics.GetAsync(q, Settings.Current, CancellationToken.None);
         }
         catch (Exception ex)
@@ -1214,7 +1281,7 @@ internal static class SkiaMode
         lock (Gate)
         {
             if (generation != _trackGeneration) return;
-            Lines.Clear(); Times.Clear(); LineWords.Clear(); _hasLyrics = false;
+            Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
             _lyricsKind = result.Kind;
             _lyricsLoading = false;
             _plainLyrics = result.Plain ?? "";
@@ -1230,6 +1297,7 @@ internal static class SkiaMode
                 Times.Add(l.Time);
                 Lines.Add(string.IsNullOrWhiteSpace(l.Text) ? "\u266a" : l.Text);
                 LineWords.Add(l.Words is { Count: > 0 } ? l.Words : null);
+                LineEnds.Add(l.End);
             }
             _hasLyrics = Lines.Count > 0;
         }
@@ -1321,6 +1389,7 @@ internal static class SkiaMode
             {
                 f.CatPhase = i * 0.016f;
                 f.Karaoke = (i % 60) / 60f;
+                f.WordKaraoke = f.Karaoke;
                 r.Render(surface.Canvas, w, h, 1.25f, f, hit, morph);
             }
             sw.Stop();
@@ -1475,6 +1544,7 @@ internal static class SkiaMode
         f.Line = shortLine;
 
         f.Karaoke = 0.72f;
+        f.WordKaraoke = 0.72f;
         f.LineGlow = 0.75f;
         // word-level layout, built exactly the way the live path builds it (estimate, since the
         // sample sheet is plain LRC); the music surface ignores it
@@ -1486,12 +1556,18 @@ internal static class SkiaMode
         f.Volume = 0.62f;
         ShotOne(r, dir, WinW, WinH, s, Surface.Volume, "volume", f);
 
-        // settings surface
+        // settings surface - the body is taller than the standard 240 DIP window, so each shot is
+        // taken at the height the window is grown to (see SkiaMode.FitWindowHeight); proving the
+        // open lyric-source list renders means capturing it at its own height, not a clipped one.
         f.Surface = Surface.Settings;
         f.UiScale = 1.05; f.Opacity = 0.95; f.MonitorIndex = 0; f.MonitorCount = 2;
         f.Accent = AccentMode.Green;
         f.AccentOverride = IslandRenderer.AccentColorFor(AccentMode.Green);
-        ShotOne(r, dir, WinW, WinH, s, Surface.Settings, "settings", f);
+        ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx()), s, Surface.Settings, "settings", f);
+        f.LyricsSourceExpanded = true;
+        f.LyricsSource = LyricsSource.Ttml;
+        ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx(true)), s, Surface.Settings, "settings-source", f);
+        f.LyricsSourceExpanded = false;
         f.AccentOverride = null;
 
         // proof that the body colour follows the cover
@@ -1515,9 +1591,9 @@ internal static class SkiaMode
         f.Words = wordSpans;
         Log.Info($"[shot] lyric sweep at 35%: word-mode lit L/R={wLeft}/{wRight} " +
                  $"line-mode lit L/R={lLeft}/{lRight} (word layout must differ and stay left)");
-        f.Karaoke = 0.35f; f.LineGlow = 0.5f;
+        f.Karaoke = 0.35f; f.WordKaraoke = 0.35f; f.LineGlow = 0.5f;
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics-words", f);
-        f.Karaoke = 0.72f; f.LineGlow = 0.75f;
+        f.Karaoke = 0.72f; f.WordKaraoke = 0.72f; f.LineGlow = 0.75f;
 
         // proof that the show/hide fade dims the whole frame
         f.Surface = Surface.Music;
@@ -1685,7 +1761,8 @@ internal static class SkiaMode
 
         var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
         using var surface = SKSurface.Create(info);
-        r.Render(surface.Canvas, w, h, s, f, new IslandLayout(),
+        var hit = new IslandLayout();
+        r.Render(surface.Canvas, w, h, s, f, hit,
             new IslandMorph { BodyW = bodyW, BodyH = bodyH, Radius = rb, Flare = flare, Alpha = 1f });
         using var img = surface.Snapshot();
         using (var data = img.Encode(SKEncodedImageFormat.Png, 90))
@@ -1700,5 +1777,37 @@ internal static class SkiaMode
             for (int x = 0; x < w; x++) { if (bmp.GetPixel(x, y).Alpha > 200) { if (l < 0) l = x; rr = x; } }
             Log.Info($"[shot]   y={y,4} L={l,4} R={rr,4} W={(l < 0 ? 0 : rr - l + 1),4} centre={(l < 0 ? -1 : (l + rr) / 2),4}");
         }
+
+        // Layout proof: a surface taller than the window it is drawn into loses its bottom rows -
+        // they render nowhere and their hit rects can never be clicked. Every interactive rect the
+        // renderer registered has to sit inside the canvas, and the canvas has to cover the body.
+        foreach (var (label, rect) in SurfaceRects(hit))
+            if (rect.Width > 1 && !InsideCanvas(rect, w, h))
+                Log.Warn($"[shot]   {name}: {label} outside the {w}x{h} canvas ({rect.Left:F0},{rect.Top:F0})-({rect.Right:F0},{rect.Bottom:F0})");
+        if (bodyH > h + 0.5f)
+            Log.Warn($"[shot]   {name}: body {bodyH:F0}px is taller than the {h}px window - the bottom {(bodyH - h):F0}px are clipped");
     }
+
+    /// <summary>Every interactive rect a frame registered, named for the shot log.</summary>
+    private static IEnumerable<(string Label, SKRect Rect)> SurfaceRects(IslandLayout hit)
+    {
+        yield return ("collapse", hit.Collapse);
+        yield return ("prev", hit.Prev);
+        yield return ("play", hit.Play);
+        yield return ("next", hit.Next);
+        yield return ("lyrics toggle", hit.LyricsToggle);
+        yield return ("seek track", hit.SeekTrack);
+        for (int i = 0; i < hit.MenuRows.Length; i++) yield return ($"menu row {i}", hit.MenuRows[i]);
+        yield return ("scale slider", hit.SettingsScale);
+        yield return ("opacity slider", hit.SettingsOpacity);
+        yield return ("lyrics source", hit.SettingsLyricsSource);
+        yield return ("monitor -", hit.SettingsMonMinus);
+        yield return ("monitor +", hit.SettingsMonPlus);
+        yield return ("back", hit.SettingsBack);
+        for (int i = 0; i < hit.SettingsSwatches.Length; i++) yield return ($"swatch {i}", hit.SettingsSwatches[i]);
+        for (int i = 0; i < hit.SettingsLyricsOptions.Length; i++) yield return ($"source option {i}", hit.SettingsLyricsOptions[i]);
+    }
+
+    private static bool InsideCanvas(SKRect r, int w, int h) =>
+        r.Left >= -0.5f && r.Top >= -0.5f && r.Right <= w + 0.5f && r.Bottom <= h + 0.5f;
 }

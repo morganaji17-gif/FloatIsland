@@ -14,6 +14,8 @@ public record TrackInfo
     public string? Artist { get; init; }
     public string? Album { get; init; }
     public string? SourceAppId { get; init; }
+    /// <summary>Spotify content ID when a canonical track URI is exposed by SMTC source metadata.</summary>
+    public string? SpotifyId { get; init; }
     public bool IsSpotify { get; init; }
     public int Status { get; init; } // 0=stopped, 1=paused, 2=playing
     public TimeSpan Position { get; init; }

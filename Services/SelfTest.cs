@@ -41,6 +41,9 @@ internal static class SelfTest
         var w1 = LrclibProvider.ParseLrc("[00:12.00]<00:12.00>Hello <00:12.60>world <00:13.40>again");
         Eq(w1.Count, 1, "lrc words: one line");
         Eq(w1[0].Text, "Hello world again", "lrc words: line text rebuilt from its words");
+        Eq(w1[0].Words![0].Text, "Hello ", "lrc words: preserve source separator");
+        var cjk = TtmlParser.Parse("<tt xmlns='http://www.w3.org/ns/ttml'><body><p begin='00:00.0' end='00:01.0'><span begin='00:00.0' end='00:00.5'>夜</span><span begin='00:00.5' end='00:01.0'>に</span></p></body></tt>");
+        Eq(cjk[0].Text, "夜に", "ttml: don't insert spaces into CJK spans");
         Eq(w1[0].Words?.Count, 3, "lrc words: word count");
         Eq(Math.Round(w1[0].Words![1].Time.TotalSeconds, 2), 12.60, "lrc words: second word time");
         Check(LrclibProvider.ParseLrc("[00:12.00] plain line")[0].Words == null,
@@ -53,13 +56,98 @@ internal static class SelfTest
         Eq(estSpans[0].From, 0f, "words: the first starts at 0");
         Eq(Math.Round(estSpans[^1].To, 3), 1f, "words: the last ends at 1");
         Check(estSpans[1].From >= estSpans[0].To, "words: spans run in order");
-        var aboutSpan = estSpans.First(w => w.Text == "about");
-        var itSpan = estSpans.First(w => w.Text == "it");
+        var aboutSpan = estSpans.First(w => w.Text.Trim() == "about");
+        var itSpan = estSpans.First(w => w.Text.Trim() == "it");
         Check(aboutSpan.To - aboutSpan.From > itSpan.To - itSpan.From,
               "words: a longer word is given more of the window");
 
         var realSpans = LrclibProvider.WordSpans(w1[0], TimeSpan.FromSeconds(12), TimeSpan.FromSeconds(14));
         Eq(Math.Round((double)realSpans[1].From, 3), 0.3, "words: inline timestamp wins over the estimate");
+        var heldLine = new LrcLine(TimeSpan.Zero, "oh oh", new[]
+        {
+            new LrcWord("oh ", TimeSpan.Zero, TimeSpan.FromSeconds(1.5)),
+            new LrcWord("oh", TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2)),
+        }, TimeSpan.FromSeconds(2));
+        var held = LrclibProvider.WordSpans(heldLine, TimeSpan.Zero, TimeSpan.FromSeconds(2));
+        Check(held[0].To > held[0].From, "words: stated end can hold a note across the next start");
+
+        var idx = AmllTtmlProvider.ParseIndex("""
+            {"rawLyricFile":"a.ttml","metadata":[["musicName",["Song"]],["artists",["Singer"]]]}
+            {"rawLyricFile":"broken.ttml","metadata":[}
+            {"rawLyricFile":"b.ttml","metadata":[["musicName",["Song (Live)"]],["artists",["Other"]]]}
+            """);
+        Eq(idx.Count, 2, "amll index: malformed row is skipped");
+        var spotifyIdx = AmllTtmlProvider.ParseSpotifyIndex("""
+            {"rawLyricFile":"known.ttml","metadata":[["spotifyId",["7ajpbW6tBpqUI9foCtwlLw","1VoTe7qVyqyMNLgZpQeugO"]],["musicName",["Known Song"]],["artists",["Artist"]]]}
+            {"rawLyricFile":"known.ttml","id":"7ajpbW6tBpqUI9foCtwlLw","metadata":[["spotifyId",["1VoTe7qVyqyMNLgZpQeugO"]],["musicName",["Known Song"]],["artists",["Artist"]]]}
+            {"rawLyricFile":"broken.ttml","metadata":[]}
+            """);
+        Eq(spotifyIdx.Count, 2, "amll spotify index: Spotify ID aliases are indexed");
+        Eq(spotifyIdx[0].Names[0], "Known Song", "amll spotify index: metadata retained");
+        Check(spotifyIdx[1].PlatformIds["spotifyId"].Contains("1VoTe7qVyqyMNLgZpQeugO"),
+              "amll spotify index: direct ID row retains metadata aliases");
+        Eq(spotifyIdx[1].Names[0], "Known Song", "amll spotify index: id rows retain metadata");
+        Check(spotifyIdx[1].PlatformIds["spotifyId"].Contains("7ajpbW6tBpqUI9foCtwlLw"),
+              "amll spotify index: direct ID matches its track");
+        Eq(AmllTtmlProvider.Find(spotifyIdx, "unmatched", "unmatched", "7ajpbW6tBpqUI9foCtwlLw", true)?.File,
+           "known.ttml", "amll spotify index: direct ID row parsed");
+        Eq(AmllTtmlProvider.Find(spotifyIdx, "unmatched title", "unmatched artist", "7ajpbW6tBpqUI9foCtwlLw", true)?.File,
+           "known.ttml", "amll match: Spotify ID is authoritative");
+        Eq(AmllTtmlProvider.Find(spotifyIdx, "unmatched title", "unmatched artist", "1VoTe7qVyqyMNLgZpQeugO", true)?.File,
+           "known.ttml", "amll match: related ID points to same sheet");
+        Eq(AmllTtmlProvider.Find(spotifyIdx, "Song", "Singer", "absent", true), null,
+           "amll match: ID lookup does not fall back within ID catalog");
+        var exact = AmllTtmlProvider.Find(idx,
+            new LyricsQuery("Song", "Singer", null, TimeSpan.FromMinutes(3)));
+        Eq(exact?.File, "a.ttml", "amll match: exact title and artist");
+        var wrongArtist = AmllTtmlProvider.Find(idx,
+            new LyricsQuery("Song", "Someone Else", null, TimeSpan.FromMinutes(3)));
+        Check(wrongArtist?.File != "b.ttml", "amll match: unrelated artist does not win on title substring");
+        Eq(AmllTtmlProvider.Normalize("Beyoncé — 夜に"), "beyonce 夜に", "amll match: accents and CJK");
+
+        var spotifyWithoutTitle = new LyricsQuery(null, null, null, TimeSpan.Zero, "7ajpbW6tBpqUI9foCtwlLw");
+        Eq(AmllTtmlProvider.Find(spotifyIdx, spotifyWithoutTitle)?.File, "known.ttml",
+           "amll match: Spotify ID works without title metadata");
+
+        // ---- SMTC track ID extraction boundary ------------------------------
+        Eq(SMTCManager.SpotifyTrackId(null, "Spotify.exe"), null,
+           "spotify ID: app executable name alone is not a track identifier");
+        Eq(SMTCManager.SpotifyTrackId(null, "spotify:track:7ajpbW6tBpqUI9foCtwlLw"),
+           "7ajpbW6tBpqUI9foCtwlLw", "spotify ID: canonical URI extraction");
+        Eq(SMTCManager.SpotifyTrackId(null, "spotify:episode:7ajpbW6tBpqUI9foCtwlLw"), null,
+           "spotify ID: episode is not used as a track ID");
+
+        // ---- TTML clock time and XML parse ----------------------------------
+        Eq(TtmlParser.ParseTime("00:03.669"), TimeSpan.FromMilliseconds(3669), "ttml time: mm:ss.fff");
+        Eq(TtmlParser.ParseTime("01:02:03.250"), new TimeSpan(0, 1, 2, 3, 250), "ttml time: hh:mm:ss.fff");
+        Eq(TtmlParser.ParseTime("250ms"), TimeSpan.FromMilliseconds(250), "ttml time: milliseconds offset");
+        Eq(TtmlParser.ParseTime("1.5h"), TimeSpan.FromMinutes(90), "ttml time: hours offset");
+        Check(TtmlParser.ParseTime("25f") == null, "ttml time: frame-rate form is not guessed");
+
+        const string ttml = """
+            <tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata">
+              <body><div>
+                <p begin="00:00.500" end="00:02.500">
+                  <span begin="00:00.500" end="00:01.000">Hello </span><span begin="00:01.000" end="00:02.000">world</span>
+                  <span ttm:role="x-translation" xml:lang="en">do not show</span>
+                </p>
+                <p begin="00:03.000" end="00:05.000"><span begin="00:03.000" end="00:04.000">Good</span><span begin="00:04.000" end="00:05.000">night</span><span ttm:role="x-bg"><span begin="00:04.000" end="00:04.500">(aside)</span></span><span ttm:role="x-roman">roman text</span></p>
+                <p begin="00:06.000" end="00:07.000"/>
+              </div></body>
+            </tt>
+            """;
+        var ttmlLines = TtmlParser.Parse(ttml);
+        Eq(ttmlLines.Count, 2, "ttml: parse lines, drop empty");
+        Eq(ttmlLines[0].Text, "Hello world", "ttml: preserve the exact inter-word space");
+        Eq(ttmlLines[0].Words?.Count, 2, "ttml: keep timed words");
+        Eq(ttmlLines[0].Words![0].End, TimeSpan.FromSeconds(1), "ttml: preserve word end");
+        Eq(ttmlLines[0].End, TimeSpan.FromMilliseconds(2500), "ttml: preserve line end");
+        Eq(ttmlLines[1].Text, "Goodnight", "ttml: skip backing vocal, romanisation and translation");
+        var heldSpans = LrclibProvider.WordSpans(ttmlLines[0], ttmlLines[0].Time, ttmlLines[0].End!.Value);
+        Eq(Math.Round((double)heldSpans[0].From, 2), 0.0, "ttml spans: first word starts on line");
+        Eq(Math.Round((double)heldSpans[0].To, 2), 0.25, "ttml spans: use its stated end, not the next start");
+        var invalidTtml = TtmlParser.Parse("<tt><body><p begin='bad'>ignored</p></body></tt>");
+        Eq(invalidTtml.Count, 0, "ttml: missing time is skipped");
 
         // ---- the line window (end estimate, interlude remainder) -------------
         var ws = TimeSpan.FromSeconds(10);
@@ -70,7 +158,9 @@ internal static class SelfTest
         var endGap = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(60), "short line");
         Check(endGap < TimeSpan.FromSeconds(12), "window: a long gap stays an interlude, not a slow line");
         var endWords = LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(60), "Hello world again",
-                                                  TimeSpan.FromSeconds(13.4));
+                                                  null, TimeSpan.FromSeconds(13.4));
+        Eq(LrclibProvider.WritableEnd(ws, TimeSpan.FromSeconds(60), "x", TimeSpan.FromSeconds(12)),
+           TimeSpan.FromSeconds(12), "window: exact source end wins over estimates");
         Check(endWords > TimeSpan.FromSeconds(13.9) && endWords < TimeSpan.FromSeconds(14.1),
               "window: a real last-word time anchors the end");
 
@@ -100,7 +190,21 @@ internal static class SelfTest
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Auto), "Auto", "lyrics source: auto label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Lrclib), "LRCLIB", "lyrics source: LRCLIB label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Local), "Local", "lyrics source: local label");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Ttml), "TTML", "lyrics source: TTML label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.None), "Off", "lyrics source: off label");
+        Eq(IslandRenderer.LyricsSourceOrder.Length, 5, "lyrics source picker: five entries");
+        Eq(IslandRenderer.SettingsHeightPx(true),
+           IslandRenderer.SettingsHeightPx() + IslandRenderer.SettingsSourceListShift,
+           "settings: the open source list grows the body by the rows it pushes down");
+        Eq(SkiaMode.WindowHeightDipFor(Surface.Settings, true), IslandRenderer.SettingsHeightPx(true),
+           "settings: the overlay window grows to the open source list");
+        Check(SkiaMode.WindowHeightDipFor(Surface.Settings, false) >= IslandRenderer.SettingsHeightPx(false)
+              && SkiaMode.WindowHeightDipFor(Surface.Settings, true) >= IslandRenderer.SettingsHeightPx(true),
+              "settings: the window covers the whole settings body, Back row included");
+        Eq(SkiaMode.WindowHeightDipFor(Surface.Music, false), 240d,
+           "settings: ordinary surfaces keep the standard 240 DIP window");
+        Check(IslandRenderer.MenuHeightPx(11) <= SkiaMode.WindowHeightDipFor(Surface.Menu, false),
+              "settings: the tallest ordinary body (11-row menu) still fits the standard window");
 
         // ---- settings normalization -----------------------------------------
         var settings = new AppSettings

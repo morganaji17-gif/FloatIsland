@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.2.11
+
+- **Actual TTML karaoke timing.** Auto lookup now checks the AMLL community TTML database by Spotify ID first when available, then falls back to conservative title/artist matching. The catalog is cached for up to a week and one matching TTML sheet is fetched on demand. Local `.ttml` files beat `.lrc` files. Word start/end and line-end timestamps are preserved; translations, romanisation and backing-vocal spans are excluded from the lead sweep.
+- **SMTC Spotify IDs.** Read a canonical Spotify URI from the SMTC source identifier when present. Windows' standard media-properties API does not expose a TrackId field, so title/artist matching remains the normal fallback.
+- **Settings source picker.** Added an explicit TTML option while keeping persisted source enum values stable. The picker is only useful if it is clickable, so the overlay window now grows to the Settings body - 264 DIP, and 370 with the list open - instead of clipping the monitor stepper and the **Back** row at the standard 240.
+- **Diagnostics:** `--selftest` now covers malformed and valid catalog rows, direct Spotify IDs and aliases, metadata matching, exact TTML word/line ends, held notes and CJK spacing. `--skia-shot` still exercises the actual word-render path.
+
 ## 2.2.10
 
 - **Word-by-word karaoke.** The lyrics page no longer sweeps the whole line at once - every
@@ -8,29 +15,29 @@
   row's own glow still peaks at the line's midpoint and is gone by its end. Ported from
   **Spicy Lyrics** as before, but at word granularity this time.
 - **Real word timings when the sheet has them.** Enhanced LRC -
-  `[00:12.00]<00:12.00>Hello <00:12.60>world` - is now parsed, and its inline timestamps drive
+  `[00:12.00]<00:12.00>Hello <00:12.60>world` - is parsed, and its inline timestamps drive
   the sweep exactly. A plain `.lrc` has no word timing, so the split is estimated from word
-  length (a character-weighted share of the line's window) and the app says so rather than
-  pretending otherwise.
+  length (a character-weighted share of the line's window) rather than pretending otherwise.
 - **A line window instead of a line gap.** LRC carries a line's start and nothing else, so the
-  end of a line is now estimated (`420 ms + 110 ms per character`, or the last inline word
-  timestamp plus a breath, clamped inside the gap to the next line). That is what keeps the
-  sweep from crawling across a 30-second instrumental.
+  end is estimated (`420 ms + 110 ms per character`, or the last inline word timestamp plus a
+  breath, clamped inside the gap to the next line). That is what keeps the sweep from crawling
+  across a 30-second instrumental.
 - **Breathing dots through an interlude.** When the active line has finished and the next one
   is still more than 3 s away, the slot that will hold it shows three dots instead of an empty
   row, so the page keeps its shape while nothing is being sung.
 - **Long lines end on a word.** A line too wide for the column is now truncated at a word
   boundary with an ellipsis, instead of being cut mid-glyph.
 - **Cost:** the lyrics page is ~1.20 ms/frame at 125 % scaling (~7 % of one core) - about
-  0.13 ms more than the single-line sweep, for one paint, gradient and clip per word. All the
-  new motion is skipped when animations are off.
-- **Diagnostics:** `--selftest` now asserts enhanced-LRC parsing, the word-span maths, the
-  character weighting and all three line-window clamps; `--skia-shot` renders the same frame
-  with word spans and as a single line span and logs both, so the word path is proven to be
-  the one drawing.
+  0.13 ms more than the single-line sweep, for one paint, gradient and clip per word. The TTML
+  index/sheet network work runs asynchronously outside the frame loop. All new motion is skipped
+  when animations are off.
+- **Diagnostics:** `--selftest` covers the source-index match, malformed index rows, TTML clock
+  times, line and word ends, held notes, CJK spacing, and the enhanced-LRC / estimate paths;
+  `--skia-shot` renders the same frame with word spans and as a single line span and logs both,
+  so the word path is proven to be the one drawing.
 - **Docs:** [`docs/LYRICS.md`](docs/LYRICS.md) gains the word-by-word, line-window and
-  interlude sections, a cost table, and the honest three-tier gap - enhanced LRC (exact),
-  estimate (approximate), TTML (not wired up).
+  interlude sections, a cost table, and the honest three-tier source behavior - TTML (exact
+  word timing when available), enhanced LRC (exact starts), plain LRC (estimated).
 
 ## 2.2.9
 

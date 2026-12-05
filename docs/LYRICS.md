@@ -173,32 +173,43 @@ a clip. `--skia-bench` times the word path, not the fallback.
 |---|---|---|
 | **1** | **Clock discipline.** Add Spicy's low-pass (`500 ms` resync threshold, `300 ms` time constant) around `LivePosition()`. | Our clock already only re-stamps on SMTC events, but SMTC *can* report a stale position after a seek. A low-pass kills the resulting one-frame snap. |
 | **2** | **Syllable motion.** Hold the last syllable of a word a beat longer than its length suggests, and ease the word span so long words are not filled linearly. | Removes the one thing the estimate obviously gets wrong: a held note at the end of a word. |
-| **3** | **True word timing (TTML).** See §6. | Replaces the estimate with facts and unlocks real syllable work. |
+| **3** | **TTML matched catalog.** Wired in 2.2.11: AMLL index lookup, a one-week local cache and matching-sheet fetch. | Word starts, word ends and line ends are real; held notes stay held. |
 
 ---
 
 ## 6. The honest gap: LRC has no word timing
 
-Spicy's word-by-word motion wants **TTML** (Apple's timed-text format), where
-every `<span>` carries `begin`/`end` per word or syllable. Plain LRC has neither.
-We cannot invent timing that is not in the file, so the app has three tiers, and
-it is always visible which one is in play:
+LRC has a line start, and enhanced LRC optionally adds a word start. Neither
+format states the word's own end or the line's end. TTML does: each lyric
+`<p>` carries its line `begin`/`end`, and each timed `<span>` carries the word's
+`begin`/`end`. The live tiers are now:
 
-1. **Enhanced LRC** — `[00:12.00]<00:12.00>Hello <00:12.60>world`. Real word
-   starts, parsed and used as-is. This is the A2 form; it costs nothing and it
-   is exact.
-2. **Estimated** — character-weighted across the line's window (§4.2). Wrong on
-   held notes, right on the ordinary case, and *identifiably* wrong: the error
-   is worst on the last word of a line, which is exactly what phase 2 targets.
-3. **TTML** — not wired up. LRCLIB serves LRC only; a second provider behind
-   `ILyricsProvider` can return word spans for the same renderer, because the
-   renderer consumes a `List<LyricWordSpan>` and does not care where it came
-   from.
+1. **TTML** — `AmllTtmlProvider` resolves title + artist against the AMLL
+   community database, caches the ~1.7 MB index locally for a week, then fetches
+   one matching sheet. `TtmlParser` uses timed spans and their stated ends;
+   elapsed time is frozen at the end of a held word, not guessed from the next
+   word's start. The actual line end also ends the sweep and gives the interlude
+   the remainder. Local `.ttml` files beat `.lrc` for a matching track.
+2. **Enhanced LRC** — `[00:12.00]<00:12.00>Hello <00:12.60>world`. Exact word
+   starts; word ends are the next start, and the line end is estimated.
+3. **Plain LRC** — character-weighted word starts across the estimated line
+   window (§4.2). This is the approximation; it is no longer mistaken for a
+   timed fact.
+
+The renderer still consumes the same compact span contract. The source now
+provides actual word and line end times when TTML has them:
 
 ```csharp
-// the renderer's whole contract: text, and where it sits inside the line
+public sealed record LrcWord(string Text, TimeSpan Time, TimeSpan? End = null);
+public sealed record LrcLine(TimeSpan Time, string Text,
+                             IReadOnlyList<LrcWord>? Words = null,
+                             TimeSpan? End = null);
 public readonly record struct LyricWordSpan(string Text, float From, float To);
 ```
+
+The AMLL TTML database is CC0 for contributor-authored material; the repository
+notes that third-party source material follows its respective source terms. The
+app fetches only a matching sheet and does not bundle the database.
 
 ---
 

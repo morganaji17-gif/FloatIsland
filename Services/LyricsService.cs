@@ -9,18 +9,26 @@ namespace FloatIsland.Services;
 
 public enum LyricsKind { None, Synced, Plain, Instrumental }
 
-public sealed record LrcWord(string Text, TimeSpan Time);
+/// <summary>One word of a line. <see cref="Text"/> keeps whatever separator followed it in the
+/// source, so a Japanese sheet with no spaces between its spans renders contiguous while an
+/// English one still gets its spaces - the renderer never inserts one itself.
+/// <see cref="End"/> is only populated by a word-timed source (TTML); everything else carries
+/// a start and has its end inferred from the next word.</summary>
+public sealed record LrcWord(string Text, TimeSpan Time, TimeSpan? End = null);
 
-/// <summary>One lyric line. <see cref="Words"/> is only populated when the sheet carries
-/// inline word timestamps (enhanced LRC, the <c>&lt;mm:ss.xx&gt;</c> form); a plain sheet
-/// leaves it null and the renderer estimates the split instead.</summary>
-public sealed record LrcLine(TimeSpan Time, string Text, IReadOnlyList<LrcWord>? Words = null);
+/// <summary>One lyric line. <see cref="Words"/> is populated when the sheet carries word
+/// timing - TTML always, enhanced LRC (<c>&lt;mm:ss.xx&gt;</c>) when present. <see cref="End"/>
+/// is set when the source states where the line stops sounding (TTML); LRC leaves it null and
+/// the renderer estimates it.</summary>
+public sealed record LrcLine(TimeSpan Time, string Text, IReadOnlyList<LrcWord>? Words = null,
+                             TimeSpan? End = null);
 
 /// <summary>A word placed inside its line, as a 0..1 fraction of the line's window.
 /// <see cref="From"/> and <see cref="To"/> are what the renderer sweeps between.</summary>
 public readonly record struct LyricWordSpan(string Text, float From, float To);
 
-public sealed record LyricsQuery(string? Title, string? Artist, string? Album, TimeSpan Duration);
+public sealed record LyricsQuery(string? Title, string? Artist, string? Album, TimeSpan Duration,
+                                 string? SourceId = null);
 
 public sealed record LyricsResult(LyricsKind Kind, IReadOnlyList<LrcLine>? Lines, string? Plain)
 {
@@ -80,9 +88,13 @@ public sealed class LyricsService : IDisposable
             case LyricsSource.Lrclib:
                 yield return new LrclibProvider();
                 yield break;
-            default: // Auto — prefer the user's own files, then LRCLIB
+            case LyricsSource.Ttml:
+                yield return new AmllTtmlProvider();
+                yield break;
+            default: // Auto — the user's own files, then exact word timing, then LRCLIB
                 if (!string.IsNullOrWhiteSpace(s.LyricsFolder))
                     yield return new LocalLrcProvider(s.LyricsFolder);
+                yield return new AmllTtmlProvider();
                 yield return new LrclibProvider();
                 yield break;
         }
@@ -197,8 +209,12 @@ public sealed class LrclibProvider : ILyricsProvider
         lines.Select(l => l with
         {
             Time = TimeSpan.FromMilliseconds(l.Time.TotalMilliseconds * k),
-            Words = l.Words?.Select(w => w with { Time = TimeSpan.FromMilliseconds(w.Time.TotalMilliseconds * k) })
-                             .ToList()
+            End = l.End is { } le ? TimeSpan.FromMilliseconds(le.TotalMilliseconds * k) : null,
+            Words = l.Words?.Select(w => w with
+            {
+                Time = TimeSpan.FromMilliseconds(w.Time.TotalMilliseconds * k),
+                End = w.End is { } we ? TimeSpan.FromMilliseconds(we.TotalMilliseconds * k) : null
+            }).ToList()
         }).ToList();
 
     private static async Task<LrcTrack?> GetAsync(int id, CancellationToken ct)
@@ -236,7 +252,7 @@ public sealed class LrclibProvider : ILyricsProvider
             if (body.Length == 0) continue;
 
             var words = ParseWords(body);
-            var text = words.Count > 0 ? string.Join(' ', words.Select(w => w.Text)) : body;
+            var text = words.Count > 0 ? string.Concat(words.Select(w => w.Text)).Trim() : body;
 
             foreach (Match m in matches)
                 result.Add(new LrcLine(TimeOf(m), text, words.Count > 0 ? words : null));
@@ -263,7 +279,9 @@ public sealed class LrclibProvider : ILyricsProvider
     }
 
     /// <summary>Splits an enhanced-LRC body on its inline word timestamps. Returns an empty list
-    /// when there are none, so a plain line is stored exactly as written.</summary>
+    /// when there are none, so a plain line is stored exactly as written. Each word keeps the
+    /// whitespace that followed it in the source, which is what lets a space-free CJK line and a
+    /// space-separated Latin one render from the same code path.</summary>
     internal static List<LrcWord> ParseWords(string body)
     {
         var words = new List<LrcWord>();
@@ -271,29 +289,34 @@ public sealed class LrclibProvider : ILyricsProvider
         if (tags.Count == 0) return words;
 
         // Anything before the first inline tag belongs to the line, not to a word.
-        string lead = body[..tags[0].Index].Trim();
+        string lead = body[..tags[0].Index].TrimStart();
         for (int i = 0; i < tags.Count; i++)
         {
             int start = tags[i].Index + tags[i].Length;
             int end = i + 1 < tags.Count ? tags[i + 1].Index : body.Length;
-            string w = body[start..end].Trim();
+            string w = body[start..end];
             if (w.Length == 0) continue;
-            if (words.Count == 0 && lead.Length > 0) w = lead + " " + w;
+            if (words.Count == 0 && lead.Length > 0) w = lead + w;
             words.Add(new LrcWord(w, TimeOf(tags[i])));
         }
+        // a separator trailing the last word would widen it for nothing
+        if (words.Count > 0) words[^1] = words[^1] with { Text = words[^1].Text.TrimEnd() };
         return words;
     }
 
-    /// <summary>The point at which a line's last word stops sounding. LRC carries line starts
-    /// only, so the gap to the next line is all we have - and a long gap is an interlude, not a
-    /// slow line. Estimating the end is what keeps the sweep from crawling across a 30 s break;
-    /// the rest of the gap is where the interlude dots live.</summary>
-    internal static TimeSpan WritableEnd(TimeSpan start, TimeSpan next, string text, TimeSpan? lastWord = null)
+    /// <summary>The point at which a line's last word stops sounding. A word-timed source (TTML)
+    /// states it, and <paramref name="knownEnd"/> carries that: real word ends and a real line
+    /// end. LRC carries line starts only, so the gap to the next line is all we have - and a long
+    /// gap is an interlude, not a slow line. Estimating the end is what keeps the sweep from
+    /// crawling across a 30 s break; the rest of the gap is where the interlude dots live.</summary>
+    internal static TimeSpan WritableEnd(TimeSpan start, TimeSpan next, string text,
+                                         TimeSpan? knownEnd = null, TimeSpan? lastWordStart = null)
     {
-        double chars = text.Count(c => !char.IsWhiteSpace(c));
-        var end = lastWord is { } lw && lw > start
-            ? lw + TimeSpan.FromMilliseconds(520)          // a word timestamp is a start, not an end
-            : start + TimeSpan.FromMilliseconds(420 + chars * 110);
+        var end = knownEnd is { } known && known > start
+            ? known
+            : lastWordStart is { } lw && lw > start
+                ? lw + TimeSpan.FromMilliseconds(520)      // a word timestamp is a start, not an end
+                : start + TimeSpan.FromMilliseconds(420 + text.Count(c => !char.IsWhiteSpace(c)) * 110);
         var ceiling = next - TimeSpan.FromMilliseconds(120);
         if (next > start && end > ceiling) end = ceiling;
         if (end < start + TimeSpan.FromMilliseconds(400)) end = start + TimeSpan.FromMilliseconds(400);
@@ -301,7 +324,9 @@ public sealed class LrclibProvider : ILyricsProvider
     }
 
     /// <summary>Word placement across a line's window. Inline timestamps win; without them the
-    /// only signal an LRC sheet carries is character count.</summary>
+    /// only signal an LRC sheet carries is character count. A word's own end (TTML) takes
+    /// precedence over the next word's start, which is what turns a held note into a hold
+    /// instead of a linear fill.</summary>
     internal static List<LyricWordSpan> WordSpans(LrcLine line, TimeSpan start, TimeSpan end)
     {
         var spans = new List<LyricWordSpan>();
@@ -311,7 +336,9 @@ public sealed class LrclibProvider : ILyricsProvider
         var words = line.Words is { Count: > 0 } ? line.Words : EstimateWords(line.Text, start, end);
         for (int i = 0; i < words.Count; i++)
         {
-            var to = i + 1 < words.Count ? words[i + 1].Time : end;
+            var to = words[i].End is { } own && own > words[i].Time ? own
+                   : i + 1 < words.Count ? words[i + 1].Time
+                   : end;
             float from01 = (float)Math.Clamp((words[i].Time - start).TotalMilliseconds / span, 0, 1);
             float to01 = (float)Math.Clamp((to - start).TotalMilliseconds / span, from01, 1);
             spans.Add(new LyricWordSpan(words[i].Text, from01, to01));
@@ -320,7 +347,8 @@ public sealed class LrclibProvider : ILyricsProvider
     }
 
     /// <summary>Character-weighted guess at word timing: a word's width plus a constant for the
-    /// breath after it is the whole model - LRC has nothing else to give.</summary>
+    /// breath after it is the whole model - LRC has nothing else to give. The trailing space goes
+    /// into the word's own text so the layout does not need to know which source produced it.</summary>
     internal static List<LrcWord> EstimateWords(string text, TimeSpan start, TimeSpan end)
     {
         var words = new List<LrcWord>();
@@ -329,16 +357,18 @@ public sealed class LrclibProvider : ILyricsProvider
         double span = Math.Max(1, (end - start).TotalMilliseconds);
         double total = parts.Sum(p => p.Length + 1.6);
         double acc = 0;
-        foreach (var p in parts)
+        for (int i = 0; i < parts.Length; i++)
         {
-            words.Add(new LrcWord(p, start + TimeSpan.FromMilliseconds(acc / total * span)));
-            acc += p.Length + 1.6;
+            words.Add(new LrcWord(i + 1 < parts.Length ? parts[i] + " " : parts[i],
+                                  start + TimeSpan.FromMilliseconds(acc / total * span)));
+            acc += parts[i].Length + 1.6;
         }
         return words;
     }
 }
 
-/// <summary>User-supplied .lrc / .txt files from a local folder.</summary>
+/// <summary>User-supplied .ttml / .lrc / .txt files from a local folder. A .ttml of the same
+/// name wins: it is the only one of the three that carries word timing.</summary>
 public sealed class LocalLrcProvider : ILyricsProvider
 {
     private readonly string _folder;
@@ -352,26 +382,21 @@ public sealed class LocalLrcProvider : ILyricsProvider
             if (string.IsNullOrWhiteSpace(_folder) || !Directory.Exists(_folder) || string.IsNullOrWhiteSpace(q.Title))
                 return null;
 
-            string[] files;
-            try { files = Directory.GetFiles(_folder, "*.lrc", SearchOption.TopDirectoryOnly); }
-            catch { return null; }
-
             string title = Sanitize(q.Title!);
             string artist = Sanitize(q.Artist ?? "");
 
-            string? bestLrc = null; int bestScore = 0;
-            foreach (var file in files)
+            // TTML first: exact word timing beats anything LRC can offer.
+            var ttml = Pick("*.ttml", title, artist, ct);
+            if (ttml != null)
             {
-                ct.ThrowIfCancellationRequested();
-                var name = Sanitize(Path.GetFileNameWithoutExtension(file));
-                if (!name.Contains(title, StringComparison.OrdinalIgnoreCase)) continue;
-                int score = 1 + (artist.Length > 0 && name.Contains(artist, StringComparison.OrdinalIgnoreCase) ? 1 : 0);
-                if (score > bestScore) { bestScore = score; bestLrc = file; }
+                var lines = TtmlParser.Parse(File.ReadAllText(ttml));
+                if (lines.Count > 0) return new LyricsResult(LyricsKind.Synced, lines, null);
             }
 
-            if (bestLrc != null)
+            var lrc = Pick("*.lrc", title, artist, ct);
+            if (lrc != null)
             {
-                var lines = LrclibProvider.ParseLrc(File.ReadAllText(bestLrc));
+                var lines = LrclibProvider.ParseLrc(File.ReadAllText(lrc));
                 if (lines.Count > 0) return new LyricsResult(LyricsKind.Synced, lines, null);
             }
 
@@ -390,6 +415,26 @@ public sealed class LocalLrcProvider : ILyricsProvider
 
             return null;
         }, ct);
+    }
+
+    /// <summary>Best-matching file of one extension: title must appear in the name, and a name
+    /// that also carries the artist wins.</summary>
+    private string? Pick(string pattern, string title, string artist, CancellationToken ct)
+    {
+        string[] files;
+        try { files = Directory.GetFiles(_folder, pattern, SearchOption.TopDirectoryOnly); }
+        catch { return null; }
+
+        string? best = null; int bestScore = 0;
+        foreach (var file in files)
+        {
+            ct.ThrowIfCancellationRequested();
+            var name = Sanitize(Path.GetFileNameWithoutExtension(file));
+            if (!name.Contains(title, StringComparison.OrdinalIgnoreCase)) continue;
+            int score = 1 + (artist.Length > 0 && name.Contains(artist, StringComparison.OrdinalIgnoreCase) ? 1 : 0);
+            if (score > bestScore) { bestScore = score; best = file; }
+        }
+        return best;
     }
 
     private static string Sanitize(string s)

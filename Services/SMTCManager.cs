@@ -196,6 +196,20 @@ public sealed class SMTCManager : IDisposable
         }
     }
 
+    /// <summary>Extracts a Spotify ID only when SMTC's source app identifier actually contains a
+    /// canonical track URI. The standard media-properties contract has no track ID field, so
+    /// title/artist matching remains the normal fallback.</summary>
+    internal static string? SpotifyTrackId(GlobalSystemMediaTransportControlsSessionMediaProperties? props,
+                                           string? sourceAppId = null)
+    {
+        _ = props; // Kept in the signature for a direct, testable SMTC extraction boundary.
+        if (string.IsNullOrWhiteSpace(sourceAppId)) return null;
+        var m = System.Text.RegularExpressions.Regex.Match(sourceAppId,
+            @"(?:spotify:track:|open\.spotify\.com/track/)([A-Za-z0-9]{22})",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
     private async Task<TrackInfo?> ReadTrackAsync()
     {
         if (_session == null) return null;
@@ -208,6 +222,7 @@ public sealed class SMTCManager : IDisposable
                 {
                     Title = props.Title,
                     Artist = props.Artist,
+                    SpotifyId = SpotifyTrackId(props, _session.SourceAppUserModelId),
                     Album = props.AlbumTitle,
                     Thumbnail = props.Thumbnail,
                     ThumbnailCacheKey = $"{_session.SourceAppUserModelId}|{props.Title}|{props.Artist}"
