@@ -257,6 +257,13 @@ internal static class SelfTest
         Check(IslandRenderer.MenuHeightPx(11) <= SkiaMode.WindowHeightDipFor(Surface.Menu, false),
               "settings: the tallest ordinary body (11-row menu) still fits the standard window");
 
+        // The collapsed surface carries lyric words only when the current pill text is exactly
+        // the active lyric line, not when it has fallen back to title/artist metadata.
+        Check(SkiaMode.CollapsedUsesWordSweepForTest("lead line", "lead line"),
+              "collapsed karaoke: active lyric line uses the spicy word sweep");
+        Check(!SkiaMode.CollapsedUsesWordSweepForTest("track title - artist", "lead line"),
+              "collapsed karaoke: title/artist fallback has no lyric word sweep");
+
         // ---- settings normalization -----------------------------------------
         var settings = new AppSettings
         {

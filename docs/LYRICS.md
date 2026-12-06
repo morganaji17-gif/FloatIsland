@@ -1,6 +1,8 @@
 # Lyrics engine — Spicy Lyrics as the reference
 
-This is the technical blueprint behind Float Island's lyrics page. The reference
+This is the technical blueprint behind Float Island's lyrics page and collapsed lyric pill.
+Both render surfaces share the same active-line timing, word sweep and bloom path; the pill uses
+its compact semibold type size. The reference
 ("kiblat") is **Spicy Lyrics**, a Spicetify extension by Spikerko that renders
 Apple-Music-style karaoke lyrics inside the Spotify desktop client
 (`github.com/Spikerko/spicy-lyrics`, AGPL-3.0). Its renderer has been

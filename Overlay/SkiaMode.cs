@@ -516,11 +516,12 @@ internal static class SkiaMode
         _lineFade = Math.Min(1f, _lineFade + dt / 0.28f);
         f.LineFade = _lineFade;
 
-        // Spicy-style line glow: a spring bloom on the active row, armed only while the lyrics
-        // page is up with something playing, so it cannot hang after a pause or page exit. The
-        // spring is the envelope and LineGlowAt is the curve, so the bloom peaks at the line's
-        // midpoint and is gone by its end.
-        Step(_surface == Surface.Lyrics && _index >= 0 && _playing ? _lineFade : 0f,
+        // Spicy-style line glow: a spring bloom on the active row, armed on the lyrics page and
+        // in the collapsed pill while something is playing, so it cannot hang after a pause or a
+        // surface change. The spring is the envelope and LineGlowAt is the curve, so the bloom
+        // peaks at the line's midpoint and is gone by its end.
+        bool glowSurface = _surface is Surface.Lyrics or Surface.Collapsed;
+        Step(glowSurface && _index >= 0 && _playing ? _lineFade : 0f,
             ref _lineGlow, ref _lineGlowVel, dt);
         f.LineGlow = _lineGlow * IslandRenderer.LineGlowAt(f.Karaoke);
 
@@ -1087,6 +1088,9 @@ internal static class SkiaMode
     internal static double WindowHeightDipFor(Surface surface, bool lyricsSourceExpanded) =>
         surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(lyricsSourceExpanded) : WinH;
 
+    internal static bool CollapsedUsesWordSweepForTest(string collapsedLine, string lyricLine) =>
+        !string.IsNullOrEmpty(lyricLine) && string.Equals(collapsedLine, lyricLine, StringComparison.Ordinal);
+
     private static double WindowHeightDip() => WindowHeightDipFor(_surface, _lyricsSourceExpanded);
 
     /// <summary>Fits the layered window to the body about to be drawn. The island hangs from the
@@ -1533,23 +1537,42 @@ internal static class SkiaMode
             MenuLabels = new[] { "Music", "Lyrics", "Lyrics sync", "Output: Speakers", "Launch at startup: On", "Hide when stopped: On", "Hide when fullscreen: On", "Media hotkeys: On", "Settings", "Collapse", "Exit" },
         };
 
-        f.Karaoke = 1f;
+        // The collapsed pill now wears the same Spicy treatment as the lyrics page, so these
+        // shots mirror the live path: the pill's line IS the active lyric line, with word spans
+        // built exactly the way the live path builds them (estimate, since the sample sheet is
+        // plain LRC). `pillWords` is what the taller surfaces below reuse.
+        string pillLine = f.Line;
+        f.Line = f.LyricLine;
+        f.LyricsReveal = 1f; f.LineFade = 1f;
+        f.Words = LrclibProvider.WordSpans(new LrcLine(TimeSpan.Zero, f.LyricLine),
+                                           TimeSpan.Zero, TimeSpan.FromSeconds(2.6));
+        var pillWords = f.Words;
+
+        f.Karaoke = 1f; f.WordKaraoke = 1f; f.LineGlow = 0.6f;
         ShotOne(r, dir, 650, 120, s, Surface.Collapsed, "collapsed", f);
+
+        // the word-by-word sweep in the pill, with its head visible mid-line
+        f.Karaoke = 0.4f; f.WordKaraoke = 0.4f; f.LineGlow = 0.7f;
+        ShotOne(r, dir, 650, 120, s, Surface.Collapsed, "collapsed-words", f);
+        var (pLeft, pRight) = CollapsedSweepSplit(r, s, f, 0.2f);
+        Log.Info($"[shot] collapsed sweep at 20%: word-mode lit L/R={pLeft}/{pRight} " +
+                 "(the lit run must stay left of the pill's midline)");
+
+        // a sheet with no word timing: the pill falls back to the single soft-edged line sweep
+        f.Words = new List<LyricWordSpan>();
+        f.Karaoke = 0.55f; f.WordKaraoke = 0.55f;
+        ShotOne(r, dir, 650, 120, s, Surface.Collapsed, "collapsed-linesweep", f);
 
         // Proof that the collapsed pill follows a long lyric instead of clipping at a fixed
         // width: with a long line it grows toward the 640 DIP cap (the window is 720).
-        string shortLine = f.Line;
         f.Line = "We've come a long way from where we began and I'll tell you all about it when I see you again";
         ShotOne(r, dir, WinW, WinH, s, Surface.Collapsed, "collapsed-long", f);
-        f.Line = shortLine;
+        f.Line = pillLine;
 
         f.Karaoke = 0.72f;
         f.WordKaraoke = 0.72f;
         f.LineGlow = 0.75f;
-        // word-level layout, built exactly the way the live path builds it (estimate, since the
-        // sample sheet is plain LRC); the music surface ignores it
-        f.Words = LrclibProvider.WordSpans(new LrcLine(TimeSpan.Zero, f.LyricLine),
-                                           TimeSpan.Zero, TimeSpan.FromSeconds(2.6));
+        f.Words = pillWords;
         ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu", f);
@@ -1600,6 +1623,32 @@ internal static class SkiaMode
         Log.Info($"[shot] fade alpha: full={BodyAlpha(r, s, f, 1f)} mid={BodyAlpha(r, s, f, 0.45f)}");
     }
 
+    /// <summary>Counts the near-white pixels on each side of the collapsed pill's centre. A word
+    /// sweep at 20% should light only the first word on the left; this guards against the pill
+    /// silently falling back to the full-line reveal.</summary>
+    private static (int left, int right) CollapsedSweepSplit(IslandRenderer r, float s, IslandFrame f, float karaoke)
+    {
+        f.Karaoke = karaoke; f.WordKaraoke = karaoke; f.LineGlow = 0f; f.Animate = false;
+        int w = 650, h = 120;
+        var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
+        using var surface = SKSurface.Create(info);
+        float bodyW = r.CollapsedWidthPx(f.Line, s), bodyH = 36 * s;
+        r.Render(surface.Canvas, w, h, s, f, new IslandLayout(),
+            new IslandMorph { BodyW = bodyW, BodyH = bodyH, Radius = 18 * s, Flare = 16 * s, Alpha = 1f });
+        using var bmp = SKBitmap.FromImage(surface.Snapshot());
+        float mid = w / 2f;
+        int left = 0, right = 0;
+        for (int y = 25; y < 62; y++)
+            for (int x = 0; x < w; x++)
+            {
+                var p = bmp.GetPixel(x, y);
+                if (p.Alpha < 250 || p.Red < 230 || p.Green < 230) continue;
+                if (x < mid) left++; else right++;
+            }
+        f.Animate = true;
+        return (left, right);
+    }
+
     private static int BodyAlpha(IslandRenderer r, float s, IslandFrame f, float alpha)
     {
         int w = (int)(WinW * s), h = (int)(WinH * s);
@@ -1634,13 +1683,12 @@ internal static class SkiaMode
         return (sung, tail);
     }
 
-    /// <summary>Counts the near-white (sung) pixels either side of the lyric column's midline.
-    /// With word-by-word layout at 35% of the line, everything lit must be on the left - that is
-    /// what distinguishes a word sweep from a line sweep.</summary>
+    /// <summary>Counts near-white pixels either side of the lyric column midline. At 35%, the
+    /// word-by-word layout must differ from the single line sweep.</summary>
     private static (int left, int right) LyricWordSplit(IslandRenderer r, float s, IslandFrame f, float karaoke)
     {
         f.Karaoke = karaoke; f.LyricsReveal = 1f; f.LineFade = 1f;
-        f.LineGlow = 0f; f.Animate = false;                       // measure the text, not the glow
+        f.LineGlow = 0f; f.Animate = false;
         int w = (int)(WinW * s), h = (int)(WinH * s);
         var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
         using var surface = SKSurface.Create(info);

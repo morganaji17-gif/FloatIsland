@@ -72,6 +72,8 @@ is still at its unsung weight. Real word timings are used when the sheet has the
 
 <img src="docs/lyrics-words-crop.png" alt="Word-by-word karaoke sweep, mid-line" width="620">
 
+The same word-by-word sweep, soft leading band, and lift/bloom now run in the collapsed pill too. The pill shows the current lyric line while lyrics are active; without a lyric line it keeps the normal title-and-artist reveal. Source word and line end times stay as stated by the sheet; only sheets without word timestamps use the existing character-weighted estimate.
+
 ### Design notes
 
 The interface is drawn with Skia at 60 fps and animated with a spring (stiffness 240,

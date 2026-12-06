@@ -22,6 +22,11 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        // Diagnostic: exercises the progress window end to end (create, paint, worker, tear
+        // down) without touching the registry or the disk, so the installer UI path is
+        // verifiable on its own.
+        if (Has(args, "--progress-selftest")) return ProgressSelfTest();
+
         // One setup at a time. Two instances racing over the same folder is the one way this
         // flow corrupts itself: both try to write Uninstall.exe and one of them aborts.
         using var single = new Mutex(initiallyOwned: true, @"Local\FloatIslandSetup", out bool owned);
@@ -115,5 +120,20 @@ internal static class Program
         for (int i = 0; i < args.Length - 1; i++)
             if (string.Equals(args[i], name, StringComparison.OrdinalIgnoreCase)) return args[i + 1];
         return null;
+    }
+
+    private static int ProgressSelfTest()
+    {
+        using var progress = new ProgressWindow();
+        progress.Run(report =>
+        {
+            for (int step = 0; step <= 20; step++)
+            {
+                report(step / 20.0, $"Step {step} of 20");
+                Thread.Sleep(60);
+            }
+        });
+        Setup.LogLine("progress-selftest ok");
+        return 0;
     }
 }

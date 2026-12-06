@@ -1,11 +1,20 @@
 # Changelog
 
+## 2.2.13
+
+- **Spicy Lyrics now carries into the collapsed pill.** The active lyric receives the same word-by-word soft-band sweep, current-word lift and bloom, and mid-line glow as the lyrics page. The title/artist fallback keeps its ordinary reveal when no lyric line is active; a sheet without word timings uses the single-line sweep. Existing source timestamps remain untouched.
+- **The installer now shows what it is doing.** Between the "install?" confirmation and the "done" message it used to unpack the embedded payload and write the whole tree with no UI at all - a silent multi-second gap where a double-click looked like it had done nothing. A small native progress window (status line + determinate bar, real per-file progress during unpack and copy) now appears the moment the work starts and closes when it finishes. The uninstall path gets the same window.
+- **Zip-slip guard while unpacking.** The payload is now extracted entry by entry with each target re-rooted and checked, so a corrupt or hostile archive cannot write outside the staging folder. As a side effect the bar advances on real work rather than a timer.
+- **Diagnostics:** `--progress-selftest` exercises the progress window end to end (create, paint, worker, tear down) without touching the registry or the disk, so the installer UI path is verifiable on its own.
+
+Note: the few seconds *before* the first dialog - the .NET single-file host decompressing this setup into `%TEMP%\.net` - run in the native host before any managed code, so nothing can be drawn there from inside the installer.
+
 ## 2.2.12
 
 - **Fixed: a real AMLL sheet parsed as zero lines.** The AMLL format declares the default TTML namespace on `<tt>` and then *resets* it with `<div xmlns="">` around the body, so every lyric `<p>` arrives in the empty namespace while the parser looked only in the TTML namespace. The ID-first lookup was resolving the sheet, fetching it, and then dropping all 49 lines. Paragraphs are now matched by local name across both spellings, so a real sheet yields its full set: word starts, word ends and line ends, all the source's own.
 - **Fixed: English sheets rendered with every word glued together.** Those sheets separate words with a real whitespace text node between spans (`</span> <span>`), which the XML parser was discarding. Whitespace nodes are now preserved and folded onto the preceding word, so a line reads `It's a.m. again` instead of `It'sa.m.again`. CJK sheets carry no such separators and are unchanged.
-- **Wider Spotify ID read.** The ID matcher now also scans the media Title and Subtitle, not just the session's source-app identifier — a player that writes the track link into its own metadata is read too. The `spotify:track:` / `open.spotify.com/track/` URI form is still required, and a negative lookahead rejects 21-character and over-length runs instead of truncating a longer token into a plausible ID.
-- **Diagnostics:** new `--ttml-probe <path>` parses one local sheet offline, exactly as the provider does. `--smtc-probe` now dumps the whole media-properties surface per session with the derived Spotify ID and states the no-ID-field boundary. `--lyrics-probe` accepts an optional 5th field as a Spotify ID and reports the AMLL TTML section (kind, lines, word-timed, stated line ends). `--selftest` covers the matcher boundary — URI form, web link, trailing slash, 21-char and over-length rejection, missing prefix — and the namespace-reset paragraph parse.
+- **Wider Spotify ID read.** The ID matcher now also scans the media Title and Subtitle, not just the session's source-app identifier - a player that writes the track link into its own metadata is read too. The `spotify:track:` / `open.spotify.com/track/` URI form is still required, and a negative lookahead rejects 21-character and over-length runs instead of truncating a longer token into a plausible ID.
+- **Diagnostics:** new `--ttml-probe <path>` parses one local sheet offline, exactly as the provider does. `--smtc-probe` now dumps the whole media-properties surface per session with the derived Spotify ID and states the no-ID-field boundary. `--lyrics-probe` accepts an optional 5th field as a Spotify ID and reports the AMLL TTML section (kind, lines, word-timed, stated line ends). `--selftest` covers the matcher boundary - URI form, web link, trailing slash, 21-char and over-length rejection, missing prefix - and the namespace-reset paragraph parse.
 
 ## 2.2.11
 

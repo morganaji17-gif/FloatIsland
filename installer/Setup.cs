@@ -69,19 +69,31 @@ internal static class Setup
     /// </summary>
     public static void Install(string dir, string appId, bool register, bool? startup, bool? desktop, bool silent)
     {
+        // A silent run has nowhere to draw and must not block; an interactive run shows the
+        // progress window so the unpack/write phase is never a dead gap.
+        if (silent) { InstallCore(dir, appId, register, startup, desktop, static (_, _) => { }); return; }
+        using var progress = new ProgressWindow();
+        progress.Run(report => InstallCore(dir, appId, register, startup, desktop, report));
+    }
+
+    private static void InstallCore(string dir, string appId, bool register, bool? startup, bool? desktop,
+                                    Action<double, string> report)
+    {
         bool upgrade = IsRegistered(appId) || File.Exists(AppExe(dir));
         LogLine($"install {Version} -> '{dir}' appId={appId} " +
                 $"startup={startup?.ToString() ?? "auto"} desktop={desktop?.ToString() ?? "auto"} " +
                 $"register={register} upgrade={upgrade}");
+        report(0.02, "Closing the running app\u2026");
         StopRunningApp();
 
         string staging = Path.Combine(Path.GetTempPath(), "FloatIslandSetup_" + Guid.NewGuid().ToString("N"));
         try
         {
+            report(0.05, "Unpacking the app\u2026");
             Directory.CreateDirectory(staging);
             using (var payload = OpenPayload())
             using (var zip = new ZipArchive(payload, ZipArchiveMode.Read))
-                zip.ExtractToDirectory(staging, overwriteFiles: true);
+                ExtractWithProgress(zip, staging, report);
 
             Directory.CreateDirectory(dir);
             // An upgrade must not leave the previous build behind: the payload is the whole
@@ -89,13 +101,15 @@ internal static class Setup
             foreach (var file in Directory.EnumerateFiles(dir)) TryDelete(file);
             foreach (var sub in Directory.EnumerateDirectories(dir)) TryDeleteDir(sub);
 
-            CopyTree(staging, dir);
+            CopyTreeWithProgress(staging, dir, report);
         }
         finally { TryDeleteDir(staging); }
 
         if (!File.Exists(AppExe(dir)))
             throw new FileNotFoundException(
                 $"The embedded payload did not contain {ExeName}. Rebuild with installer/build.ps1.", AppExe(dir));
+
+        report(0.92, "Creating shortcuts\u2026");
 
         // The uninstaller lives next to the app, so Add/Remove Programs keeps working even
         // after the downloaded setup.exe has been deleted from the Downloads folder.
@@ -119,6 +133,7 @@ internal static class Setup
 
         if (register) RegisterUninstall(dir, appId);
 
+        report(1.0, "Finishing\u2026");
         LogLine($"install ok (desktop={wantDesktop} startup={wantStartup})");
     }
 
@@ -126,17 +141,31 @@ internal static class Setup
 
     public static void Uninstall(string dir, string appId, bool register, bool silent)
     {
+        if (silent) { UninstallCore(dir, appId, register, static (_, _) => { }); return; }
+        using var progress = new ProgressWindow();
+        progress.Run(report => UninstallCore(dir, appId, register, report));
+    }
+
+    private static void UninstallCore(string dir, string appId, bool register, Action<double, string> report)
+    {
+        report(0.05, "Stopping the app\u2026");
         LogLine($"uninstall '{dir}' appId={appId} register={register}");
         StopRunningApp();
+
+        report(0.3, "Removing shortcuts\u2026");
         TryDelete(StartMenuLink);
         TryDelete(DesktopLink);
         ClearAutostart(appId);
 
+        report(0.55, "Updating the app list\u2026");
         if (register)
             try { Registry.CurrentUser.DeleteSubKeyTree($@"{UninstallKeyRoot}\{appId}", false); }
             catch (Exception ex) { LogLine("arp delete: " + ex.Message); }
 
+        report(0.75, "Deleting files\u2026");
         DeleteInstallDir(dir);
+
+        report(1.0, "Finishing\u2026");
         LogLine("uninstall ok");
     }
 
@@ -286,13 +315,62 @@ internal static class Setup
         return asm.GetManifestResourceStream(name)!;
     }
 
-    private static void CopyTree(string from, string to)
+    /// <summary>Unzips the embedded payload entry by entry so the bar advances with real work,
+    /// not a timer. Each target is re-rooted and checked, so a hostile or corrupt zip cannot
+    /// write outside the staging folder (zip-slip).</summary>
+    private static void ExtractWithProgress(ZipArchive zip, string destination, Action<double, string> report)
     {
-        Directory.CreateDirectory(to);
-        foreach (var file in Directory.EnumerateFiles(from))
-            File.Copy(file, Path.Combine(to, Path.GetFileName(file)), overwrite: true);
-        foreach (var dir in Directory.EnumerateDirectories(from))
-            CopyTree(dir, Path.Combine(to, Path.GetFileName(dir)));
+        string root = Path.GetFullPath(destination);
+        string rootPrefix = root.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var entries = zip.Entries;
+        int total = entries.Count;
+        int done = 0;
+        Directory.CreateDirectory(root);
+
+        foreach (var entry in entries)
+        {
+            string target = Path.GetFullPath(Path.Combine(root, entry.FullName));
+            if (!target.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"payload entry escapes the install folder: {entry.FullName}");
+
+            if (string.IsNullOrEmpty(entry.Name))
+            {
+                Directory.CreateDirectory(target);
+            }
+            else
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                using var source = entry.Open();
+                using var sink = new FileStream(target, FileMode.Create, FileAccess.Write, FileShare.None);
+                source.CopyTo(sink);
+            }
+
+            done++;
+            report(0.05 + 0.65 * (total == 0 ? 1.0 : (double)done / total), $"Unpacking {done}/{total}\u2026");
+        }
+    }
+
+    private static void CopyTreeWithProgress(string from, string to, Action<double, string> report)
+    {
+        int total = 0;
+        try { total = Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories).Count(); }
+        catch { /* the fraction is cosmetic; the copy still runs */ }
+        int done = 0;
+
+        void Copy(string source, string destination)
+        {
+            Directory.CreateDirectory(destination);
+            foreach (var file in Directory.EnumerateFiles(source))
+            {
+                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), overwrite: true);
+                done++;
+                report(0.72 + 0.18 * (total == 0 ? 1.0 : (double)done / total), $"Writing {done}/{total}\u2026");
+            }
+            foreach (var dir in Directory.EnumerateDirectories(source))
+                Copy(dir, Path.Combine(destination, Path.GetFileName(dir)));
+        }
+
+        Copy(from, to);
     }
 
     /// <summary>File.Copy with a short exponential backoff. A freshly written executable can

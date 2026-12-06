@@ -198,7 +198,24 @@ internal sealed class IslandRenderer : IDisposable
         float tx = xl + 40 * s, maxX = xr - 40 * s;
         c.Save(); c.ClipRect(new SKRect(tx, 0, Math.Max(tx, maxX), ph));
         float baseY = Baseline(tp, ph / 2f);
-        KaraokeText(c, f.Line, tx, baseY, f.Karaoke, _semi, 13 * s, maxX - tx);
+        if (!string.IsNullOrEmpty(f.LyricLine) && string.Equals(f.Line, f.LyricLine, StringComparison.Ordinal))
+        {
+            // The pill gets the same Spicy treatment as the lyrics page, at its own semibold
+            // size: the word-by-word sweep with the soft band and the lift/bloom while a line is
+            // in flight, and the single line sweep when the sheet carries no word timing. The
+            // title/artist fallback keeps the plain reveal - it has nothing to karaoke.
+            // When paused, preserve the already-lit lyric rather than reverting its tail to dim.
+            float lineFade = f.Playing ? f.LineFade : 1f;
+            float lit = 0.55f + 0.45f * Math.Clamp(lineFade, 0f, 1f);
+            byte unsungA = (byte)(255 * 0.55f);          // Spicy's unsung tail, revealed fully here
+            byte sungA = (byte)(255 * lit);
+            ActiveLyricLine(c, f, f.Line, tx, baseY, unsungA, sungA, f.Karaoke, f.LineGlow, AccentOf(f),
+                f.TintAmount > 0.05f, s, 13 * s, maxX - tx, _semi);
+        }
+        else
+        {
+            KaraokeText(c, f.Line, tx, baseY, f.Karaoke, _semi, 13 * s, maxX - tx);
+        }
         c.Restore();
 
         if (f.Playing && f.Bars != null)
@@ -354,7 +371,7 @@ internal sealed class IslandRenderer : IDisposable
                 byte unsungA = (byte)(255 * 0.55f * reveal);
                 byte sungA = (byte)(255 * lit * reveal);
                 ActiveLyricLine(c, f, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
-                    f.TintAmount > 0.05f, s, 17.5f * s, lw);
+                    f.TintAmount > 0.05f, s, 17.5f * s, lw, _bold);
             }
             else if (d == 1 && f.Interlude > 0.5f)
             {
@@ -851,15 +868,18 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
     /// <summary>The active lyric row, word by word when the line has word spans (the Spicy
     /// Lyrics look): every word carries its own soft-edged sweep, the word being sung lifts and
-    /// blooms, and the line keeps a mid-line glow behind the whole run.</summary>
+    /// blooms, and the line keeps a mid-line glow behind the whole run. <paramref name="tf"/> is
+    /// the face the surface draws in - the lyrics page is bold, the collapsed pill semibold - so
+    /// the run measures with the same face it renders with, and its width lands on the width the
+    /// surface used to size itself.</summary>
     private void ActiveLyricLine(SKCanvas c, IslandFrame f, string text, float x, float baseY,
         byte unsungA, byte sungA, float karaoke, float glow, SKColor accent, bool tinted,
-        float s, float size, float maxW)
+        float s, float size, float maxW, SKTypeface tf)
     {
         var words = f.Words;
         if (words.Count == 0)     // no spans: the line's own single sweep
         {
-            KaraokeLine(c, text, x, baseY, unsungA, sungA, karaoke, glow, accent, tinted, s, size);
+            KaraokeLine(c, text, x, baseY, unsungA, sungA, karaoke, glow, accent, tinted, s, size, tf);
             return;
         }
 
@@ -870,14 +890,14 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float sigma = (4f + 8f * g) * 0.5f * s;
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = _bold, TextSize = size,
+                IsAntialias = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
             c.DrawText(text, x, baseY, bloom);
         }
 
-        var probe = P(_bold, size, White);
+        var probe = P(tf, size, White);
         float space = probe.MeasureText(" ");
         float cx = x;
         float limit = x + maxW;
@@ -886,28 +906,39 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         for (int i = 0; i < words.Count; i++)
         {
             var wd = words[i];
+            // Each word already carries its own source separator (LRC keeps it, TTML folds it
+            // onto the word, CJK has none), so the word's own measure is the whole advance.
+            // Adding a space on top would double every gap and push the run past the width the
+            // surface measured the line at - which is exactly how a line that fits would end up
+            // ellipsised in the pill.
             float ww = probe.MeasureText(wd.Text);
             if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
             if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
-            DrawWord(c, f, wd, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size);
-            cx += ww + space;
+            DrawWord(c, f, wd, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size, tf);
+            cx += ww;
+            if (i + 1 < words.Count && !EndsInSpace(wd.Text) && !StartsInSpace(words[i + 1].Text))
+                cx += space;                                                   // only when the source has none
         }
         if (clipped)
         {
             using var ell = new SKPaint
             {
-                IsAntialias = true, Typeface = _bold, TextSize = size,
+                IsAntialias = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, unsungA)
             };
             c.DrawText("\u2026", cx, baseY, ell);
         }
     }
 
+    private static bool EndsInSpace(string text) => text.Length > 0 && char.IsWhiteSpace(text[^1]);
+    private static bool StartsInSpace(string text) => text.Length > 0 && char.IsWhiteSpace(text[0]);
+
     /// <summary>One word of the active line: the unsung form, then the sung run clipped to this
     /// word's own progress, with the Spicy soft band on the leading edge. The word in flight
     /// lifts and blooms by `sin(pi*p)` of its own span.</summary>
     private void DrawWord(SKCanvas c, IslandFrame f, LyricWordSpan word, float x, float baseY,
-        float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s, float size)
+        float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s,
+        float size, SKTypeface tf)
     {
         if (w <= 0.5f || string.IsNullOrEmpty(word.Text)) return;
 
@@ -922,7 +953,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
         using (var dim = new SKPaint
         {
-            IsAntialias = true, Typeface = _bold, TextSize = size,
+            IsAntialias = true, Typeface = tf, TextSize = size,
             Color = new SKColor(255, 255, 255, unsungA)
         })
             c.DrawText(word.Text, x, y, dim);
@@ -933,7 +964,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = _bold, TextSize = size,
+                IsAntialias = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.4f * pop)),
                 ImageFilter = SKImageFilter.CreateBlur(size * 0.16f, size * 0.16f)
             };
@@ -942,7 +973,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
         float revealW = p * w;
         float band = Math.Clamp(w * 0.35f, size * 0.35f, size * 1.6f);
-        using var sung = new SKPaint { IsAntialias = true, Typeface = _bold, TextSize = size };
+        using var sung = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
         sung.Shader = SKShader.CreateLinearGradient(
             new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
             new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
@@ -973,11 +1004,11 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     /// base alpha, a bright sung run with a gradient leading edge, and a spring-driven bloom that
     /// peaks at the line's midpoint.</summary>
     private void KaraokeLine(SKCanvas c, string text, float x, float baseY, byte unsungA, byte sungA,
-        float karaoke, float glow, SKColor accent, bool tinted, float s, float size)
+        float karaoke, float glow, SKColor accent, bool tinted, float s, float size, SKTypeface tf)
     {
         if (string.IsNullOrEmpty(text)) return;
 
-        var probe = P(_bold, size, White);
+        var probe = P(tf, size, White);
         float w = probe.MeasureText(text);
 
         float g = Math.Clamp(glow, 0f, 1f);
@@ -988,7 +1019,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float sigma = (4f + 8f * g) * 0.5f * s;
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = _bold, TextSize = size,
+                IsAntialias = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
@@ -998,7 +1029,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         // unsung remainder
         using (var dim = new SKPaint
         {
-            IsAntialias = true, Typeface = _bold, TextSize = size,
+            IsAntialias = true, Typeface = tf, TextSize = size,
             Color = new SKColor(255, 255, 255, unsungA)
         })
             c.DrawText(text, x, baseY, dim);
@@ -1009,7 +1040,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         // Soft leading edge: full brightness left of the band, easing to the unsung alpha at the
         // sweep head. Spicy gives each *word* a 20% band; mapped onto a line it is clamped small.
         float band = Math.Clamp(w * 0.10f, size * 0.5f, size * 2.6f);
-        using var sung = new SKPaint { IsAntialias = true, Typeface = _bold, TextSize = size };
+        using var sung = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
         sung.Shader = SKShader.CreateLinearGradient(
             new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
             new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
