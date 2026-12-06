@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.14
+
+- **Fixed updater install detection.** The updater now recognizes a registered install when its registry path matches, or the default per-user installer directory when `Uninstall.exe` is present. Portable copies in other folders remain classified as portable.
+- **Diagnostics:** added install-path classification tests for registry matches, default install fallback, missing uninstaller marker, and arbitrary portable folders.
+
 ## 2.2.13
 
 - **Spicy Lyrics now carries into the collapsed pill.** The active lyric receives the same word-by-word soft-band sweep, current-word lift and bloom, and mid-line glow as the lyrics page. The title/artist fallback keeps its ordinary reveal when no lyric line is active; a sheet without word timings uses the single-line sweep. Existing source timestamps remain untouched.

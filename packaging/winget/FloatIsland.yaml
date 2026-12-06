@@ -12,7 +12,7 @@
 #     SilentWithProgress: --silent
 #   ProductCode: FloatIsland        # matches the HKCU Add/Remove Programs key it writes
 PackageIdentifier: morganaji17-gif.FloatIsland
-PackageVersion: 2.2.13
+PackageVersion: 2.2.14
 PackageLocale: en-US
 Publisher: morganaji17-gif
 PackageName: Float Island
@@ -27,7 +27,7 @@ Tags:
 Installers:
   - Architecture: x64
     InstallerType: zip
-    InstallerUrl: https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.13/FloatIsland-win-x64.zip
+    InstallerUrl: https://github.com/morganaji17-gif/FloatIsland/releases/download/v2.2.14/FloatIsland-win-x64.zip
     InstallerSha256: REPLACE_WITH_SHA256_OF_ZIP
     NestedInstallerType: portable
     NestedInstallerFiles:

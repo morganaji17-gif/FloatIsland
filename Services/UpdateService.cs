@@ -65,26 +65,46 @@ public sealed class UpdateService
         }
     }
 
-    /// <summary>Non-null only when this copy is a registered install - i.e. an Add/Remove
-    /// Programs entry points at the folder we are running from.
-    ///
-    /// A portable unzipped copy returns null, and that is the point: handing such a copy to
-    /// Setup.exe with no arguments would install a <em>second</em> Float Island into
-    /// %LOCALAPPDATA%\Programs, repoint autostart at it, and leave both running. Portable
-    /// copies are told to download instead.</summary>
+    /// <summary>Returns the current directory when it is a registered install. If registry
+    /// metadata is absent or stale, recognize the installer's default per-user directory only
+    /// when its adjacent uninstaller exists. A random portable copy still returns null.</summary>
     public static string? InstalledDir()
     {
+        string mine;
+        try { mine = RunningDir; }
+        catch { return null; }
+
+        string? installLocation = null;
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(
                 $@"Software\Microsoft\Windows\CurrentVersion\Uninstall\{AppId}");
-            if (key?.GetValue("InstallLocation") is not string location) return null;
-
-            string mine = RunningDir;
-            string theirs = Path.GetFullPath(location).TrimEnd(Path.DirectorySeparatorChar);
-            return string.Equals(mine, theirs, StringComparison.OrdinalIgnoreCase) ? mine : null;
+            installLocation = key?.GetValue("InstallLocation") as string;
         }
-        catch { return null; }
+        catch { /* use the deterministic installer's default-location check below */ }
+
+        return ClassifyInstalledDirectory(mine, installLocation, DefaultInstallDir,
+            hasUninstaller: File.Exists(Path.Combine(mine, "Uninstall.exe")));
+    }
+
+    internal static string DefaultInstallDirForTest() => DefaultInstallDir;
+
+    private static string DefaultInstallDir => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "FloatIsland");
+
+    internal static string? InstalledDirForTest(string runningDir, string? installLocation, bool hasUninstaller) =>
+        ClassifyInstalledDirectory(runningDir, installLocation, DefaultInstallDir, hasUninstaller);
+
+    private static string? ClassifyInstalledDirectory(string runningDir, string? installLocation,
+                                                       string defaultDir, bool hasUninstaller)
+    {
+        string mine = Path.GetFullPath(runningDir).TrimEnd(Path.DirectorySeparatorChar);
+        if (installLocation is not null &&
+            string.Equals(mine, Path.GetFullPath(installLocation).TrimEnd(Path.DirectorySeparatorChar),
+                          StringComparison.OrdinalIgnoreCase))
+            return mine;
+        string expected = Path.GetFullPath(defaultDir).TrimEnd(Path.DirectorySeparatorChar);
+        return hasUninstaller && string.Equals(mine, expected, StringComparison.OrdinalIgnoreCase) ? mine : null;
     }
 
     /// <summary>Current build version, read from the same assembly the badge uses.</summary>

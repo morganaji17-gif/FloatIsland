@@ -284,6 +284,21 @@ internal static class SelfTest
         Eq(settings.LyricsSource, LyricsSource.Auto, "settings: invalid lyrics source defaults");
         Eq(settings.HorizontalAlign, HorizontalAlign.Center, "settings: invalid alignment defaults");
 
+        // ---- update install-path classification ----------------------------
+        string defaultInstallDir = UpdateService.DefaultInstallDirForTest();
+        Eq(UpdateService.InstalledDirForTest(defaultInstallDir, installLocation: null, hasUninstaller: true),
+           Path.GetFullPath(defaultInstallDir).TrimEnd(Path.DirectorySeparatorChar),
+           "update: default installer path recognized without registry metadata");
+        Eq(UpdateService.InstalledDirForTest(defaultInstallDir, installLocation: null, hasUninstaller: false), null,
+           "update: default path without installer marker remains portable");
+        Eq(UpdateService.InstalledDirForTest(Path.Combine(Path.GetTempPath(), "FloatIslandPortable"),
+               installLocation: null, hasUninstaller: true), null,
+           "update: arbitrary portable folder is not mistaken for an install");
+        string registeredInstallDir = Path.Combine(Path.GetTempPath(), "FloatIslandRegistered");
+        Eq(UpdateService.InstalledDirForTest(registeredInstallDir, installLocation: registeredInstallDir,
+               hasUninstaller: false), Path.GetFullPath(registeredInstallDir).TrimEnd(Path.DirectorySeparatorChar),
+           "update: matching registry install is recognized outside default folder");
+
         // ---- Spotify session matching -------------------------------------
         Check(TrackInfo.IsSpotifyApp("Spotify.exe"), "spotify: Spotify.exe");
         Check(TrackInfo.IsSpotifyApp("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "spotify: package AUMID");
