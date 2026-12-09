@@ -93,11 +93,13 @@ public sealed class LyricsService : IDisposable
                 yield break;
             case LyricsSource.Spicy:
                 yield return new SpicyLyricsProvider();
+                yield return new LyricsPlusProvider();
                 yield break;
-            default: // Auto - local files, Spicy Lyrics API, AMLL, then LRCLIB
+            default: // Auto - local files, Spicy Lyrics API, LyricsPlus (Apple/Musixmatch syllable sync), AMLL, then LRCLIB
                 if (!string.IsNullOrWhiteSpace(s.LyricsFolder))
                     yield return new LocalLrcProvider(s.LyricsFolder);
                 yield return new SpicyLyricsProvider();
+                yield return new LyricsPlusProvider();
                 yield return new AmllTtmlProvider();
                 yield return new LrclibProvider();
                 yield break;

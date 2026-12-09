@@ -340,6 +340,33 @@ internal static class SelfTest
         Eq(SkiaMode.CorrectTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20)),
            TimeSpan.FromMilliseconds(10350), "karaoke clock: large error is bounded per correction");
 
+        // Bidirectional Spicy-style clock sync
+        Eq(SkiaMode.SyncTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(10040)),
+           TimeSpan.FromSeconds(10), "sync clock: tiny jitter inside 60ms deadband ignored");
+        Check(SkiaMode.SyncTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(9800)) < TimeSpan.FromSeconds(10),
+              "sync clock: moderate backward drift eases back smoothly");
+        Eq(SkiaMode.SyncTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(12)),
+           TimeSpan.FromSeconds(12), "sync clock: forward seek >= 500ms resyncs immediately");
+        Eq(SkiaMode.SyncTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(8)),
+           TimeSpan.FromSeconds(8), "sync clock: backward seek >= 500ms resyncs immediately");
+
+        // LyricsPlus syllable-synced JSON parsing
+        var lpJson = System.Text.Encoding.UTF8.GetBytes("""
+            {"type":"Word","metadata":{"source":"Apple"},"lyrics":[
+              {"time":1000,"duration":1500,"text":"Di sebuah","syllabus":[
+                {"time":1000,"duration":400,"text":"Di "},
+                {"time":1400,"duration":400,"text":"se"},
+                {"time":1800,"duration":700,"text":"buah "}
+              ],"element":{"isBackground":false}},
+              {"time":2600,"duration":500,"text":"(bg)","element":{"isBackground":true}}
+            ]}
+            """);
+        var lpRes = LyricsPlusProvider.ParseResponse(lpJson, TimeSpan.FromSeconds(180));
+        Check(lpRes is { Kind: LyricsKind.Synced, Lines.Count: 1 }, "lyricsplus: parses synced lines and skips background vocals");
+        Eq(lpRes!.Lines![0].Text, "Di sebuah", "lyricsplus: joins split syllables cleanly without phantom spaces");
+        Eq(lpRes.Lines[0].Words?.Count, 3, "lyricsplus: preserves individual syllable timings");
+        Eq(lpRes.Lines[0].Words![1].End, TimeSpan.FromMilliseconds(1800), "lyricsplus: preserves exact syllable end");
+
         Eq(Math.Round(IslandRenderer.LineGlowAt(0f), 5), 0f, "karaoke glow: begins at zero");
         Eq(Math.Round(IslandRenderer.LineGlowAt(0.5f), 5), 1f, "karaoke glow: peaks at line midpoint");
         Eq(Math.Round(IslandRenderer.LineGlowAt(1f), 5), 0f, "karaoke glow: fades at line end");

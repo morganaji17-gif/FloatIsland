@@ -458,11 +458,19 @@ internal sealed class OverlayWindow : IDisposable
     {
         if (ms == _frameMs) return;
         _frameMs = ms;
+        bool wantHiRes = ms > 0 && ms <= 16;
+        if (wantHiRes != _hiResTimer)
+        {
+            if (wantHiRes) timeBeginPeriod(1);
+            else timeEndPeriod(1);
+            _hiResTimer = wantHiRes;
+        }
         KillTimer(Handle, (IntPtr)1);
         if (ms > 0) SetTimer(Handle, (IntPtr)1, ms, IntPtr.Zero);
     }
 
     private uint _frameMs = uint.MaxValue;
+    private bool _hiResTimer;
 
     public void Close()
     {
@@ -564,6 +572,7 @@ internal sealed class OverlayWindow : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_hiResTimer) { timeEndPeriod(1); _hiResTimer = false; }
         FreeSurface();
     }
 
@@ -658,6 +667,8 @@ internal sealed class OverlayWindow : IDisposable
     }
     [DllImport("user32.dll")] private static extern IntPtr SetTimer(IntPtr h, IntPtr id, uint elapse, IntPtr proc);
     [DllImport("user32.dll")] private static extern bool KillTimer(IntPtr h, IntPtr id);
+    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint uPeriod);
     [DllImport("user32.dll")] private static extern void PostQuitMessage(int code);
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr h);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr h, IntPtr dc);

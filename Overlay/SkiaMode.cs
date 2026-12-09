@@ -53,7 +53,7 @@ internal static class SkiaMode
     private static SpicySpring _lineGlowSpring = new(0f, 1.00f, 0.50f, 0f);
     private static int _lastIndex = -1;
     private static TimeSpan _pos, _durationTs;
-    private static long _posStamp;
+    private static double _posStampSec;
     private static string? _trackKey;
     // Incremented whenever the published track identity changes, including session loss.
     // Async artwork/lyrics work must still match this generation before it can publish.
@@ -74,7 +74,9 @@ internal static class SkiaMode
     // animated body metrics (px) + velocities
     private static float _mw, _mh, _mr, _mf;
     private static float _vw, _vh, _vr, _vf;
-    private static long _lastTick;
+    private static double _lastTickSec;
+
+    private static double NowSec() => System.Diagnostics.Stopwatch.GetTimestamp() / (double)System.Diagnostics.Stopwatch.Frequency;
 
     // input / hover / auto-collapse
     private static float _mouseX, _mouseY;
@@ -100,7 +102,7 @@ internal static class SkiaMode
     private static float _washAlpha;
     private static SKColor _washL, _washM, _washR;
 
-    private const uint TimerMs = 16;
+    private const uint TimerMs = 8; // ~120 fps with 1ms Windows timer resolution for silky karaoke sweeps
     private const int WinW = 720, WinH = 240;
     private const int CollapseAfterMs = 1500;
     private const int VolumeHoldMs = 1600;
@@ -417,8 +419,9 @@ internal static class SkiaMode
     private static bool Frame()
     {
         long now = Environment.TickCount64;
-        float dt = _lastTick == 0 ? 1f / 60f : Math.Clamp((now - _lastTick) / 1000f, 0.001f, 0.05f);
-        _lastTick = now;
+        double nowSec = NowSec();
+        float dt = _lastTickSec <= 0 ? 1f / 120f : Math.Clamp((float)(nowSec - _lastTickSec), 0.0005f, 0.05f);
+        _lastTickSec = nowSec;
 
         TickIndex();
 
@@ -473,7 +476,7 @@ internal static class SkiaMode
             SetSurface(Surface.Collapsed);
 
         float s = (float)_window.Scale * (float)Settings.Current.UiScale;
-        var f = new IslandFrame { Surface = _surface, MenuLabels = Menu, CatPhase = now / 1000f, Logo = _logo };
+        var f = new IslandFrame { Surface = _surface, MenuLabels = Menu, CatPhase = (float)nowSec, Logo = _logo };
 
         lock (Gate)
         {
@@ -620,16 +623,14 @@ internal static class SkiaMode
             if (t == null || t.Status != 2) return;
             lock (Gate)
             {
-                long now = Environment.TickCount64;
-                var projected = _pos + (_playing
-                    ? TimeSpan.FromMilliseconds(now - _posStamp)
+                double nowSec = NowSec();
+                var projected = _pos + (_playing && _posStampSec > 0
+                    ? TimeSpan.FromSeconds(nowSec - _posStampSec)
                     : TimeSpan.Zero);
-                // SMTC samples are quantized and occasionally stale. Correct only forward,
-                // smoothing significant drift so refreshes do not jerk the karaoke edge.
-                var position = CorrectTimelinePosition(projected, t.Position);
+                var position = SyncTimelinePosition(projected, t.Position);
 
                 _pos = position;
-                _posStamp = now;
+                _posStampSec = nowSec;
                 _playing = true;
                 if (t.Duration > TimeSpan.Zero)
                 {
@@ -650,6 +651,19 @@ internal static class SkiaMode
         return projected + TimeSpan.FromMilliseconds(correctionMs);
     }
 
+    /// <summary>Bidirectional Spicy-style low-pass clock sync (JITTER_RESYNC_THRESHOLD = 500 ms).
+    /// Large seeks/drifts (> 500 ms) lock immediately; moderate forward/backward drift eases smoothly
+    /// so lyrics never stay permanently ahead of or behind the vocal; tiny SMTC jitter (&lt; 60 ms)
+    /// is ignored so the karaoke sweep glides at constant velocity.</summary>
+    internal static TimeSpan SyncTimelinePosition(TimeSpan projected, TimeSpan sample)
+    {
+        double errMs = (sample - projected).TotalMilliseconds;
+        if (Math.Abs(errMs) >= 500.0) return sample;
+        if (Math.Abs(errMs) < 60.0) return projected;
+        double gain = errMs > 0 ? 0.35 : 0.22;
+        return projected + TimeSpan.FromMilliseconds(errMs * gain);
+    }
+
     private static void Step(float target, ref float v, ref float vel, float dt)
     {
         if (!Settings.Current.EnableAnimations) { v = target; vel = 0; return; }
@@ -666,7 +680,8 @@ internal static class SkiaMode
     private static TimeSpan LivePosition()
     {
         var pos = _pos;
-        if (_playing) pos += TimeSpan.FromMilliseconds(Environment.TickCount64 - _posStamp);
+        if (_playing && _posStampSec > 0)
+            pos += TimeSpan.FromSeconds(Math.Max(0.0, NowSec() - _posStampSec));
         pos -= TimeSpan.FromMilliseconds(_lyricsOffsetMs);
         if (pos < TimeSpan.Zero) return TimeSpan.Zero;
         return _durationTs > TimeSpan.Zero && pos > _durationTs ? _durationTs : pos;
@@ -969,7 +984,7 @@ internal static class SkiaMode
             _ = Smtc.SeekAsync(_durationTs * frac);
             // Move our own clock with the seek now, so the sweep is right before SMTC's
             // timeline event lands.
-            lock (Gate) { _pos = _durationTs * frac; _posStamp = Environment.TickCount64; }
+            lock (Gate) { _pos = _durationTs * frac; _posStampSec = NowSec(); }
             return;
         }
         SetSurface(Surface.Collapsed);
@@ -1210,11 +1225,22 @@ internal static class SkiaMode
 
             _title = t.Title ?? ""; _artist = t.Artist ?? "";
             _hasTrack = t.HasTrack;
+            bool wasPlaying = _playing;
             _playing = t.Status == 2;
-            _pos = t.Position; _posStamp = Environment.TickCount64; _durationTs = t.Duration;
+            double nowSec = NowSec();
+            if (!trackChanged && wasPlaying && _playing && _posStampSec > 0)
+            {
+                var projected = _pos + TimeSpan.FromSeconds(Math.Max(0.0, nowSec - _posStampSec));
+                _pos = SyncTimelinePosition(projected, t.Position);
+            }
+            else
+            {
+                _pos = t.Position;
+            }
+            _posStampSec = nowSec; _durationTs = t.Duration;
             _progress = t.Duration.TotalMilliseconds > 0
-                ? Math.Clamp(t.Position.TotalMilliseconds / t.Duration.TotalMilliseconds, 0, 1) : 0;
-            _elapsed = Fmt(t.Position); _duration = Fmt(t.Duration);
+                ? Math.Clamp(_pos.TotalMilliseconds / t.Duration.TotalMilliseconds, 0, 1) : 0;
+            _elapsed = Fmt(_pos); _duration = Fmt(t.Duration);
         }
 
         if (trackChanged && t.Thumbnail != null)
@@ -1283,7 +1309,7 @@ internal static class SkiaMode
             _title = _artist = "";
             _hasTrack = _playing = false;
             _pos = _durationTs = TimeSpan.Zero;
-            _posStamp = 0; _progress = 0;
+            _posStampSec = 0; _progress = 0;
             _elapsed = _duration = "--:--";
         }
     }

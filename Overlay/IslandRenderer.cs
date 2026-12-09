@@ -968,7 +968,6 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         }
 
         var probe = P(tf, size, White);
-        float space = probe.MeasureText(" ");
         float cx = x;
         float limit = x + maxW;
         bool clipped = false;
@@ -979,12 +978,16 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float ww = probe.MeasureText(wd.Text);
             if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
             if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
+            // True when this span is part of a split multi-syllable word (no whitespace boundary
+            // before or after it). Keeping scale tight on split syllables prevents kerning gaps
+            // inside a word while preserving full liquid gradient sweep, lift, and glow.
+            bool joinedNext = i + 1 < words.Count && !EndsInSpace(wd.Text) && !StartsInSpace(words[i + 1].Text);
+            bool joinedPrev = i > 0 && !EndsInSpace(words[i - 1].Text) && !StartsInSpace(wd.Text);
+            bool isSplitSyllable = joinedNext || joinedPrev;
             WordVisualState? springState = f.WordStates != null && i < f.WordStates.Count
                 ? f.WordStates[i] : null;
-            DrawWord(c, f, wd, springState, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size, tf);
+            DrawWord(c, f, wd, springState, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size, tf, isSplitSyllable);
             cx += ww;
-            if (i + 1 < words.Count && !EndsInSpace(wd.Text) && !StartsInSpace(words[i + 1].Text))
-                cx += space;                                                   // only when the source has none
         }
         if (clipped)
         {
@@ -1011,7 +1014,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
     private void DrawWord(SKCanvas c, IslandFrame f, LyricWordSpan word, WordVisualState? springState,
         float x, float baseY, float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s,
-        float size, SKTypeface tf)
+        float size, SKTypeface tf, bool isSplitSyllable = false)
     {
         if (w <= 0.5f || string.IsNullOrEmpty(word.Text)) return;
 
@@ -1024,19 +1027,21 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             // Compact surfaces (collapsed pill, 13px) use a gentler scale/lift envelope so
             // words stay vertically balanced inside the 36 DIP pill; expanded lyrics get the
-            // full Spicy Lyrics spring pop.
+            // full Spicy Lyrics spring pop. Split syllables keep scale tight so letters inside
+            // one word never separate while still getting smooth lift and glow.
             bool compact = size < 15f * s;
-            float motionMul = compact ? 0.45f : 1f;
+            float liftMul = compact ? 0.45f : 1f;
+            float scaleMul = isSplitSyllable ? (compact ? 0.15f : 0.30f) : liftMul;
             if (springState is { } st)
             {
-                scale = 1f + (Math.Clamp(st.Scale, 0.90f, 1.10f) - 1f) * motionMul;
-                yOffsetPx = st.YOffset * size * motionMul;
+                scale = 1f + (Math.Clamp(st.Scale, 0.90f, 1.10f) - 1f) * scaleMul;
+                yOffsetPx = st.YOffset * size * liftMul;
                 wordGlow = Math.Clamp(st.Glow, 0f, 1.2f);
             }
             else
             {
-                scale = 1f + (SpicyCurves.ScaleAt(p) - 1f) * motionMul;
-                yOffsetPx = SpicyCurves.YOffsetAt(p) * size * motionMul;
+                scale = 1f + (SpicyCurves.ScaleAt(p) - 1f) * scaleMul;
+                yOffsetPx = SpicyCurves.YOffsetAt(p) * size * liftMul;
                 wordGlow = SpicyCurves.GlowAt(p);
             }
         }
@@ -1089,7 +1094,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             // Spicy Lyrics full-pass soft gradient sweep: the transition band glides from
             // (-band .. 0) at p=0 to (w .. w + band) at p=1 so every letter starts dim,
             // lights up silkily across the gradient edge, and finishes at 100% sungA.
-            float band = Math.Clamp(w * 0.30f, size * 0.30f, size * 1.4f);
+            float band = Math.Clamp(w * 0.42f, size * 0.45f, size * 1.5f);
             float head = x + p * (w + band);
             float tail = head - band;
             using var sweep = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
