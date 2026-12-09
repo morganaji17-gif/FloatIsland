@@ -31,7 +31,7 @@ internal static class SkiaMode
     private static bool _playing, _hasTrack, _hasLyrics;
     private static LyricsKind _lyricsKind = LyricsKind.None;
     private static bool _lyricsLoading;
-    private static string _plainLyrics = "", _lyricsStatus = "";
+    private static string _plainLyrics = "", _lyricsStatus = "", _lyricsCredit = "";
     private static double _progress;
     private static string _elapsed = "--:--", _duration = "--:--";
     private static readonly List<string> Lines = new();
@@ -41,13 +41,16 @@ internal static class SkiaMode
     /// <summary>Where each line stops sounding, when the sheet states it (TTML only).</summary>
     private static readonly List<TimeSpan?> LineEnds = new();
     private static int _index = -1;
-    private static float _scroll, _scrollVel;
+    private static SpicySpring _scrollSpring = new(0f, 1.65f, 0.88f, 0f);
     /// <summary>Word layout for the active lyric line, plus the index it was built for so a
     /// line change rebuilds it once instead of every frame.</summary>
     private static readonly List<LyricWordSpan> WordSpans = new();
+    private static readonly List<WordSpringState> WordSprings = new();
+    private static readonly List<WordVisualState> WordVisuals = new();
     private static int _spanIndex = -1;
     private static TimeSpan _spanStart, _spanEnd;
-    private static float _lyricsReveal, _lineFade = 1f, _lineGlow, _lineGlowVel;
+    private static float _lyricsReveal, _lineFade = 1f;
+    private static SpicySpring _lineGlowSpring = new(0f, 1.00f, 0.50f, 0f);
     private static int _lastIndex = -1;
     private static TimeSpan _pos, _durationTs;
     private static long _posStamp;
@@ -419,9 +422,9 @@ internal static class SkiaMode
 
         TickIndex();
 
-        // Re-anchor the lyric clock against SMTC about once a second while playing. The
-        // timeline events Spotify raises are sparse, so extrapolating from the last one can
-        // drift; this keeps the sweep on the audio without polling metadata.
+        // Re-anchor the extrapolated lyric clock against SMTC about once a second while
+        // playing. SMTC updates arrive in chunks, so only correct when its sample differs
+        // materially from the local clock; tiny sampling jitter should not ripple the sweep.
         if (_playing && now - _lastPosSync > 1000)
         {
             _lastPosSync = now;
@@ -489,6 +492,7 @@ internal static class SkiaMode
             f.LyricsLoading = _lyricsLoading;
             f.PlainLyrics = _plainLyrics;
             f.LyricsStatus = _lyricsStatus;
+            f.LyricsCredit = _lyricsCredit;
             f.LyricsSource = Settings.Current.LyricsSource;
             f.LyricsSourceExpanded = _lyricsSourceExpanded;
             f.Lines = new List<string>(Lines);
@@ -516,21 +520,26 @@ internal static class SkiaMode
         _lineFade = Math.Min(1f, _lineFade + dt / 0.28f);
         f.LineFade = _lineFade;
 
-        // Spicy-style line glow: a spring bloom on the active row, armed on the lyrics page and
-        // in the collapsed pill while something is playing, so it cannot hang after a pause or a
-        // surface change. The spring is the envelope and LineGlowAt is the curve, so the bloom
-        // peaks at the line's midpoint and is gone by its end.
-        bool glowSurface = _surface is Surface.Lyrics or Surface.Collapsed;
-        Step(glowSurface && _index >= 0 && _playing ? _lineFade : 0f,
-            ref _lineGlow, ref _lineGlowVel, dt);
-        f.LineGlow = _lineGlow * IslandRenderer.LineGlowAt(f.Karaoke);
-
-        // word-by-word layout for the active line, and the interlude dots for a long gap
-        RebuildWordSpans();
-        f.Words = WordSpans;
-        f.Interlude = InterludeRunning() ? 1f : 0f;
-        f.Animate = Settings.Current.EnableAnimations;
+        // karaoke reveal (computed first so line glow and word springs use the current frame's playhead)
+        f.Karaoke = KaraokeProgress();
         f.WordKaraoke = WordKaraokeProgress();
+        f.Animate = Settings.Current.EnableAnimations;
+
+        // Spicy-style line glow: analytical spring (1.00 Hz / 0.50) riding the active line's
+        // midpoint bloom envelope. Armed on the lyrics page and collapsed pill while playing.
+        bool glowSurface = _surface is Surface.Lyrics or Surface.Collapsed;
+        float glowTarget = glowSurface && _index >= 0 && _playing
+            ? _lineFade * IslandRenderer.LineGlowAt(f.Karaoke)
+            : 0f;
+        _lineGlowSpring.SetGoal(glowTarget);
+        f.LineGlow = Math.Clamp(_lineGlowSpring.Step(dt, f.Animate), 0f, 1.2f);
+
+        // word-by-word layout + per-word analytical springs (scale, y-offset, glow), and interlude dots
+        RebuildWordSpans();
+        StepWordSprings(f.WordKaraoke, dt, f.Animate);
+        f.Words = WordSpans;
+        f.WordStates = WordVisuals;
+        f.Interlude = InterludeRunning() ? 1f : 0f;
 
         // body targets + spring
         float targetW = _surface == Surface.Collapsed ? _renderer.CollapsedWidthPx(f.Line, s)
@@ -551,12 +560,8 @@ internal static class SkiaMode
         Step(targetR, ref _mr, ref _vr, dt);
         Step(targetF, ref _mf, ref _vf, dt);
 
-        _scrollVel += (0f - _scroll) * 240f * dt - _scrollVel * 22f * dt;
-        _scroll += _scrollVel * dt;
-        f.LyricScroll = _scroll;
-
-        // karaoke reveal
-        f.Karaoke = KaraokeProgress();
+        _scrollSpring.SetGoal(0f);
+        f.LyricScroll = _scrollSpring.Step(dt, f.Animate);
         f.DotsActive = _surface == Surface.Lyrics ? 1 : 0;
 
         // title marquee
@@ -616,15 +621,12 @@ internal static class SkiaMode
             lock (Gate)
             {
                 long now = Environment.TickCount64;
-                // The clock already running, extrapolated to this instant. A resync must never
-                // drag it backwards: Spotify republishes its timeline seconds apart, so a
-                // value that lands behind the running clock would snap the sweep back inside
-                // the line. A real backward seek arrives as its own timeline event, which
-                // runs a full refresh instead.
                 var projected = _pos + (_playing
                     ? TimeSpan.FromMilliseconds(now - _posStamp)
                     : TimeSpan.Zero);
-                var position = t.Position > projected ? t.Position : projected;
+                // SMTC samples are quantized and occasionally stale. Correct only forward,
+                // smoothing significant drift so refreshes do not jerk the karaoke edge.
+                var position = CorrectTimelinePosition(projected, t.Position);
 
                 _pos = position;
                 _posStamp = now;
@@ -639,6 +641,13 @@ internal static class SkiaMode
             }
         }
         catch (Exception ex) { Log.Debug($"[skia] clock resync: {ex.Message}"); }
+    }
+
+    internal static TimeSpan CorrectTimelinePosition(TimeSpan projected, TimeSpan sample)
+    {
+        var error = sample - projected;
+        var correctionMs = Math.Clamp(error.TotalMilliseconds, 0, 1000) * 0.35;
+        return projected + TimeSpan.FromMilliseconds(correctionMs);
     }
 
     private static void Step(float target, ref float v, ref float vel, float dt)
@@ -687,10 +696,42 @@ internal static class SkiaMode
         _spanIndex = _index; _spanStart = start; _spanEnd = end;
 
         WordSpans.Clear();
+        WordSprings.Clear();
+        WordVisuals.Clear();
         if (_index < 0 || _index >= Lines.Count || end <= start) return;
         WordSpans.AddRange(LrclibProvider.WordSpans(
             new LrcLine(start, Lines[_index], _index < LineWords.Count ? LineWords[_index] : null,
                         _index < LineEnds.Count ? LineEnds[_index] : null), start, end));
+        for (int i = 0; i < WordSpans.Count; i++)
+        {
+            WordSprings.Add(WordSpringState.CreateResting());
+            WordVisuals.Add(new WordVisualState(SpicyCurves.IdleScale, SpicyCurves.IdleYOffset, 0f));
+        }
+    }
+
+    private static void StepWordSprings(float wordKaraoke, float dt, bool animate)
+    {
+        if (WordSprings.Count != WordSpans.Count)
+        {
+            WordSprings.Clear();
+            WordVisuals.Clear();
+            for (int i = 0; i < WordSpans.Count; i++)
+            {
+                WordSprings.Add(WordSpringState.CreateResting());
+                WordVisuals.Add(new WordVisualState(SpicyCurves.IdleScale, SpicyCurves.IdleYOffset, 0f));
+            }
+        }
+        double lineMs = Math.Max(1.0, (_spanEnd - _spanStart).TotalMilliseconds);
+        for (int i = 0; i < WordSpans.Count; i++)
+        {
+            var span = WordSpans[i];
+            float p = IslandRenderer.WordReveal(wordKaraoke, span);
+            double wordMs = (span.To - span.From) * lineMs;
+            bool emphasized = wordMs >= 650.0;
+            var state = WordSprings[i];
+            WordVisuals[i] = state.Step(p, dt, animate, emphasized);
+            WordSprings[i] = state;
+        }
     }
 
     /// <summary>One normalized playhead per word. In TTML, the spoken word includes its own
@@ -699,25 +740,16 @@ internal static class SkiaMode
     private static float WordKaraokeProgress()
     {
         if (_index < 0 || _index >= Lines.Count || !_playing || WordSpans.Count == 0) return KaraokeProgress();
-        var pos = LivePosition();
-        var (lineStart, lineEnd) = LineWindow();
-        double lineMs = Math.Max(1, (lineEnd - lineStart).TotalMilliseconds);
-        double elapsed = (pos - lineStart).TotalMilliseconds;
+        return WordKaraokeProgressAt(LivePosition(), LineWindow(), WordSpans);
+    }
 
-        for (int i = 0; i < WordSpans.Count; i++)
-        {
-            var span = WordSpans[i];
-            double wordStart = span.From * lineMs;
-            double wordEnd = span.To * lineMs;
-            if (elapsed < wordStart) return Math.Clamp(span.From, 0f, 1f);
-            if (elapsed <= wordEnd || i == WordSpans.Count - 1)
-            {
-                if (wordEnd <= wordStart) return Math.Clamp(span.To, 0f, 1f);
-                return (float)Math.Clamp(span.From + (elapsed - wordStart) / (wordEnd - wordStart) *
-                                         (span.To - span.From), 0, 1);
-            }
-        }
-        return 1f;
+    internal static float WordKaraokeProgressAt(TimeSpan position,
+        (TimeSpan Start, TimeSpan End) window, IReadOnlyList<LyricWordSpan> spans)
+    {
+        if (spans.Count == 0) return 1f;
+        double lineMs = Math.Max(1, (window.End - window.Start).TotalMilliseconds);
+        double progress = (position - window.Start).TotalMilliseconds / lineMs;
+        return Math.Clamp((float)progress, 0f, 1f);
     }
 
     /// <summary>True once the active line has finished sounding and a real gap runs to the next
@@ -1078,7 +1110,7 @@ internal static class SkiaMode
     {
         if (s != Surface.Menu) _beforeMenu = s;
         _surface = s;
-        _scroll = 0; _scrollVel = 0;
+        _scrollSpring.SetGoal(0f, snap: true);
         _leftAt = Environment.TickCount64;
     }
 
@@ -1229,9 +1261,9 @@ internal static class SkiaMode
         Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
         _lyricsKind = LyricsKind.None; _lyricsLoading = false;
         _plainLyrics = ""; _lyricsStatus = "";
-        _index = -1; _lastIndex = -1; _scroll = 0; _scrollVel = 0;
-        _lineGlow = 0; _lineGlowVel = 0;
-        WordSpans.Clear(); _spanIndex = -1;
+        _index = -1; _lastIndex = -1; _scrollSpring.SetGoal(0f, snap: true);
+        _lineGlowSpring.SetGoal(0f, snap: true);
+        WordSpans.Clear(); WordSprings.Clear(); WordVisuals.Clear(); _spanIndex = -1;
         if (_cover != null) Retired.Add(_cover);
         _cover = null;
         _tint = new SKColor(8, 9, 11); _hasTint = false;
@@ -1265,7 +1297,7 @@ internal static class SkiaMode
             if (generation != _trackGeneration) return;
             Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
             _lyricsKind = LyricsKind.None; _lyricsLoading = true;
-            _plainLyrics = ""; _lyricsStatus = "";
+            _plainLyrics = ""; _lyricsStatus = ""; _lyricsCredit = "";
         }
 
         LyricsResult result;
@@ -1289,6 +1321,7 @@ internal static class SkiaMode
             _lyricsKind = result.Kind;
             _lyricsLoading = false;
             _plainLyrics = result.Plain ?? "";
+            _lyricsCredit = result.Kind == LyricsKind.Synced ? result.Plain ?? "" : "";
             _lyricsStatus = result.Kind switch
             {
                 LyricsKind.Instrumental => IslandRenderer.LyricsStatusText(LyricsKind.Instrumental, false),
@@ -1342,8 +1375,8 @@ internal static class SkiaMode
         if (idx == _index) return;
 
         int delta = idx - _index;
-        float s = (float)_window.Scale;
-        if (_index >= 0 && Math.Abs(delta) <= 6) _scroll += delta * 30f * s;
+        float s = (float)_window.Scale * (float)Settings.Current.UiScale;
+        if (_index >= 0 && Math.Abs(delta) <= 6) _scrollSpring.Position += delta * 32f * s;
         _index = idx;
     }
 
@@ -1516,6 +1549,7 @@ internal static class SkiaMode
             Lines = lines,
             LyricIndex = 2,
             HasLyrics = true,
+            LyricsKind = LyricsKind.Synced,
             Playing = true,
             Progress = 0.42,
             Elapsed = "01:12",

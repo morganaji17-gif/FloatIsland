@@ -30,6 +30,7 @@ internal sealed class IslandFrame
     public bool LyricsLoading;
     public string PlainLyrics = "";
     public string LyricsStatus = "";
+    public string LyricsCredit = "";
     public LyricsSource LyricsSource = LyricsSource.Auto;
     public bool LyricsSourceExpanded;
 
@@ -53,6 +54,9 @@ internal sealed class IslandFrame
     /// <summary>Word placement for the active line, as 0..1 fractions of that line's window.
     /// Empty means "draw the line as one sweep".</summary>
     public List<LyricWordSpan> Words = new();
+    /// <summary>Optional per-word spring states (scale, y-offset, glow) matching <see cref="Words"/>.
+    /// When null or shorter than <see cref="Words"/>, the renderer falls back to stateless Spicy curves.</summary>
+    public List<WordVisualState>? WordStates;
     /// <summary>0..1 phase of the word currently being sung. Normally identical to Karaoke; the
     /// renderer accepts a separate value so word paths can use a finer time window in future.</summary>
     public float WordKaraoke;
@@ -109,12 +113,12 @@ internal sealed class IslandRenderer : IDisposable
 {
     private readonly SKTypeface _bold, _semi, _med;
 
-    private static readonly SKColor GradTop = new(0x0F, 0x10, 0x13);
-    private static readonly SKColor GradBottom = new(0x04, 0x04, 0x05);
+    private static readonly SKColor GradTop = new(0x13, 0x15, 0x1B);
+    private static readonly SKColor GradBottom = new(0x07, 0x08, 0x0B);
     private static readonly SKColor White = SKColors.White;
-    private static readonly SKColor Dim = new(255, 255, 255, 158);
-    private static readonly SKColor Faint = new(255, 255, 255, 128);
-    private static readonly SKColor Edge = new(255, 255, 255, 26);
+    private static readonly SKColor Dim = new(255, 255, 255, 168);
+    private static readonly SKColor Faint = new(255, 255, 255, 132);
+    private static readonly SKColor Edge = new(255, 255, 255, 34);
 
     public IslandRenderer(string fontDir)
     {
@@ -165,6 +169,8 @@ internal sealed class IslandRenderer : IDisposable
         using var path = BuildPath(xl, xr, m.Flare, m.Radius, m.BodyH, 0);
         Body(c, path, m.BodyW, m.BodyH, s, xl, 0, f.Tint, f.TintAmount);
 
+        if (f.Surface is Surface.Music or Surface.Lyrics)
+            DrawAmbientBackdrop(c, path, m.BodyW, m.BodyH, s, xl, f);
         if (f.Surface == Surface.Lyrics) DrawWash(c, path, m.BodyW, m.BodyH, s, xl, f);
 
         c.Save();
@@ -191,7 +197,7 @@ internal sealed class IslandRenderer : IDisposable
         float cx = w / 2f, xl = cx - bodyW / 2f, xr = cx + bodyW / 2f, ph = 36 * s;
 
         if (f.Cover != null && f.TintAmount > 0.02f)
-            Glow(c, xl + 19 * s, ph / 2f, 23 * s, AccentOf(f), 0.22f * f.TintAmount, s);
+            Glow(c, xl + 19 * s, ph / 2f, 26 * s, AccentOf(f), (0.24f + 0.08f * f.Beat) * f.TintAmount, s);
 
         CoverCircle(c, f, xl + 19 * s, ph / 2f, 11.5f * s, s);
 
@@ -200,14 +206,9 @@ internal sealed class IslandRenderer : IDisposable
         float baseY = Baseline(tp, ph / 2f);
         if (!string.IsNullOrEmpty(f.LyricLine) && string.Equals(f.Line, f.LyricLine, StringComparison.Ordinal))
         {
-            // The pill gets the same Spicy treatment as the lyrics page, at its own semibold
-            // size: the word-by-word sweep with the soft band and the lift/bloom while a line is
-            // in flight, and the single line sweep when the sheet carries no word timing. The
-            // title/artist fallback keeps the plain reveal - it has nothing to karaoke.
-            // When paused, preserve the already-lit lyric rather than reverting its tail to dim.
             float lineFade = f.Playing ? f.LineFade : 1f;
             float lit = 0.55f + 0.45f * Math.Clamp(lineFade, 0f, 1f);
-            byte unsungA = (byte)(255 * 0.55f);          // Spicy's unsung tail, revealed fully here
+            byte unsungA = (byte)(255 * 0.50f);
             byte sungA = (byte)(255 * lit);
             ActiveLyricLine(c, f, f.Line, tx, baseY, unsungA, sungA, f.Karaoke, f.LineGlow, AccentOf(f),
                 f.TintAmount > 0.05f, s, 13 * s, maxX - tx, _semi);
@@ -220,24 +221,28 @@ internal sealed class IslandRenderer : IDisposable
 
         if (f.Playing && f.Bars != null)
             DrawBars(c, xr - 24 * s, ph / 2f, 13 * s, 13 * s, f.Bars, f.AudioActive, f.Beat, s,
-                new SKColor(255, 255, 255, 220));
+                f.TintAmount > 0.05f ? Mix(White, AccentOf(f), 0.35f).WithAlpha(230) : new SKColor(255, 255, 255, 225));
 
-        // hairline playback progress tucked into the bottom edge
+        // hairline playback progress tucked into the bottom edge with a subtle glowing tip
         if (f.HasTrack && f.Progress > 0.001)
         {
-            float px0 = xl + 13 * s, px1 = xr - 13 * s, py = ph - 1.7f * s;
+            float px0 = xl + 15 * s, px1 = xr - 15 * s, py = ph - 1.8f * s;
+            float headX = px0 + (px1 - px0) * Math.Clamp((float)f.Progress, 0f, 1f);
+            var progColor = f.TintAmount > 0.05f ? Mix(White, AccentOf(f), 0.45f) : White;
             using var bg = new SKPaint
             {
-                IsAntialias = true, Color = new SKColor(255, 255, 255, 0x24),
-                StrokeWidth = 1.3f * s, StrokeCap = SKStrokeCap.Round
+                IsAntialias = true, Color = new SKColor(255, 255, 255, 0x22),
+                StrokeWidth = 1.4f * s, StrokeCap = SKStrokeCap.Round
             };
             c.DrawLine(px0, py, px1, py, bg);
             using var fg = new SKPaint
             {
-                IsAntialias = true, Color = new SKColor(255, 255, 255, 215),
-                StrokeWidth = 1.3f * s, StrokeCap = SKStrokeCap.Round
+                IsAntialias = true, Color = progColor.WithAlpha(225),
+                StrokeWidth = 1.4f * s, StrokeCap = SKStrokeCap.Round
             };
-            c.DrawLine(px0, py, px0 + (px1 - px0) * Math.Clamp((float)f.Progress, 0f, 1f), py, fg);
+            c.DrawLine(px0, py, headX, py, fg);
+            using var tip = new SKPaint { IsAntialias = true, Color = White.WithAlpha(240) };
+            c.DrawCircle(headX, py, 1.5f * s, tip);
         }
 
         float fx = 16 * s;
@@ -260,32 +265,37 @@ internal sealed class IslandRenderer : IDisposable
         if (f.TintAmount > 0.02f)
         {
             var accentGlow = AccentOf(f);
-            Glow(c, left + 32 * s, ctop + 32 * s, 78 * s, accentGlow, 0.28f * f.TintAmount, s);
-            if (lyricsPage) Glow(c, right - 90 * s, bottom * 0.45f, 150 * s, accentGlow, 0.10f * f.TintAmount, s);
+            float beatBoost = 1f + Math.Clamp(f.Beat, 0f, 1f) * 0.16f;
+            Glow(c, left + 32 * s, ctop + 32 * s, 86 * s, accentGlow, 0.30f * f.TintAmount * beatBoost, s);
+            if (lyricsPage) Glow(c, right - 95 * s, bottom * 0.48f, 165 * s, accentGlow, 0.14f * f.TintAmount, s);
         }
 
-        CoverRounded(c, f, left, ctop, 64 * s, 16 * s, s);
+        CoverRounded(c, f, left, ctop, 64 * s, 14 * s, s, f.TintAmount > 0.05f ? AccentOf(f) : (SKColor?)null);
 
-        float tx = left + (64 + 14) * s, tw = colW - (64 + 14 + 12) * s;
-        var title = P(_semi, 16 * s, White);
-        var artist = P(_med, 12.5f * s, Dim);
+        float tx = left + (64 + 14) * s, tw = colW - (64 + 14 + (lyricsPage ? 12 : 70)) * s;
+        var title = P(_bold, 15.5f * s, White);
+        var artist = P(_med, 12.2f * s, Dim);
         {
-            c.Save(); c.ClipRect(new SKRect(tx, ctop, tx + tw, ctop + 64 * s));
+            c.Save(); c.ClipRect(new SKRect(tx, ctop, tx + Math.Max(0, tw), ctop + 66 * s));
             if (f.MarqueeOffset < -0.5f)
                 title.MeasureText(f.Title);   // warm
-            c.DrawText(f.Title, tx + f.MarqueeOffset, ctop + 23 * s, title);
-            c.DrawText(Clip(f.Artist, artist, tw), tx, ctop + 43 * s, artist);
+            c.DrawText(f.Title, tx + f.MarqueeOffset, ctop + 22 * s, title);
+            c.DrawText(Clip(f.Artist, artist, Math.Max(0, tw)), tx, ctop + 41 * s, artist);
             if (!lyricsPage && f.HasLyrics && !string.IsNullOrEmpty(f.LyricLine))
-                KaraokeText(c, f.LyricLine, tx, ctop + 61 * s, f.Karaoke, _semi, 12 * s, tw);
+            {
+                string preview = Clip(f.LyricLine, P(_semi, 11.5f * s, White), Math.Max(0, tw));
+                KaraokeLine(c, preview, tx, ctop + 59 * s, 115, 240, f.Karaoke,
+                    f.LineGlow * 0.45f, AccentOf(f), f.TintAmount > 0.05f, s, 11.5f * s, _semi);
+            }
             c.Restore();
         }
 
         if (!lyricsPage)
         {
             if (f.Bars != null)
-                DrawBars(c, right - 57 * s, ctop + 26 * s, 14 * s, 15 * s, f.Bars, f.AudioActive, f.Beat, s,
-                    new SKColor(255, 255, 255, 190));
-            DrawCat(c, right - 30 * s, ctop + 24 * s, 26 * s, f.CatPhase);
+                DrawBars(c, right - 56 * s, ctop + 26 * s, 15 * s, 16 * s, f.Bars, f.AudioActive, f.Beat, s,
+                    f.TintAmount > 0.05f ? Mix(White, AccentOf(f), 0.35f).WithAlpha(220) : new SKColor(255, 255, 255, 200));
+            DrawCat(c, right - 28 * s, ctop + 24 * s, 26 * s, f.CatPhase);
         }
 
         float py = ctop + 64 * s + 8 * s;
@@ -310,10 +320,22 @@ internal sealed class IslandRenderer : IDisposable
         hit.Next = new SKRect(cxm + 25 * s, cyy - 15 * s, cxm + 55 * s, cyy + 15 * s);
 
         float togx = left + colW - 14 * s;
+        var accent = AccentOf(f);
         if (lyricsPage)
         {
-            using var pill = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x14) };
-            c.DrawRoundRect(new SKRect(togx - 17 * s, cyy - 13 * s, togx + 17 * s, cyy + 13 * s), 13 * s, 13 * s, pill);
+            var pillRect = new SKRect(togx - 17 * s, cyy - 13 * s, togx + 17 * s, cyy + 13 * s);
+            using var pill = new SKPaint
+            {
+                IsAntialias = true,
+                Color = f.TintAmount > 0.05f ? accent.WithAlpha(0x2C) : new SKColor(255, 255, 255, 0x1A)
+            };
+            c.DrawRoundRect(pillRect, 13 * s, 13 * s, pill);
+            using var pillBorder = new SKPaint
+            {
+                IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1f * s,
+                Color = f.TintAmount > 0.05f ? accent.WithAlpha(0x68) : new SKColor(255, 255, 255, 0x30)
+            };
+            c.DrawRoundRect(pillRect, 13 * s, 13 * s, pillBorder);
         }
         Hover(c, f.Hover == 3, togx, cyy, 15 * s, s);
         Icon(c, IconKind.Lyrics, togx, cyy, 16 * s, lyricsPage ? White : Dim, s);
@@ -326,94 +348,120 @@ internal sealed class IslandRenderer : IDisposable
         }
 
         float dx = left + colW + 0.5f * s;
-        float dy0 = ctop + 30 * s, dy1 = bottom - pad;
+        float dy0 = ctop + 14 * s, dy1 = bottom - pad - 6 * s;
         float drawn = dy0 + (dy1 - dy0) * Math.Clamp(f.LyricsReveal, 0f, 1f);
-        using (var dv = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x17), StrokeWidth = 1 * s })
+        using (var dv = new SKPaint
+        {
+            IsAntialias = true, StrokeWidth = 1 * s,
+            Shader = SKShader.CreateLinearGradient(new SKPoint(dx, dy0), new SKPoint(dx, dy1),
+                new[] { SKColors.Transparent, new SKColor(255, 255, 255, 0x24), SKColors.Transparent },
+                new[] { 0f, 0.5f, 1f }, SKShaderTileMode.Clamp)
+        })
             c.DrawLine(dx, dy0, dx, drawn, dv);
 
-        float lx = dx + 24 * s, lw = right - 18 * s - lx;
-        c.Save();
-        c.ClipRect(new SKRect(lx - 14 * s, ctop, lx + lw, bottom - pad));
-        float rowH = 31 * s, midY = ctop + (H - 2 * pad) / 2f;
+        float lx = dx + 22 * s, lw = right - 12 * s - lx;
+        float clipTop = ctop - 2 * s, clipBottom = bottom - pad + 4 * s;
+        var clipRect = new SKRect(lx - 16 * s, clipTop, lx + lw + 6 * s, clipBottom);
+        float rowH = 32 * s, midY = ctop + (H - 2 * pad) / 2f;
         var slide = (1f - Math.Clamp(f.LyricsReveal, 0f, 1f)) * 14 * s;   // rows slide in from the right
-        var accent = AccentOf(f);
+        bool hasSyncedLines = f.Lines.Count > 0 && f.LyricsKind != LyricsKind.Plain && f.LyricsKind != LyricsKind.Instrumental;
+
+        c.Save();
+        c.ClipRect(clipRect);
         if (f.LyricsKind == LyricsKind.Plain && !string.IsNullOrWhiteSpace(f.PlainLyrics))
         {
             var plain = P(_med, 12 * s, new SKColor(255, 255, 255, 225));
-            DrawWrappedText(c, f.PlainLyrics, lx, ctop + 20 * s, lw, bottom - pad - ctop - 28 * s, 17 * s, plain);
+            DrawWrappedText(c, f.PlainLyrics, lx, ctop + 20 * s, lw, bottom - pad - ctop - 48 * s, 17 * s, plain);
         }
-        else if (f.LyricsLoading || (f.LyricsKind is LyricsKind.None or LyricsKind.Instrumental) || f.Lines.Count == 0)
+        else if (f.LyricsLoading || !hasSyncedLines)
         {
-            var status = P(_semi, 12 * s, new SKColor(255, 255, 255, 190));
+            var status = P(_semi, 12.5f * s, new SKColor(255, 255, 255, 195));
             string message = string.IsNullOrWhiteSpace(f.LyricsStatus)
                 ? LyricsPresentation.StatusText(f.LyricsKind, f.LyricsLoading) : f.LyricsStatus;
             c.DrawText(Clip(string.IsNullOrWhiteSpace(message) ? "No lyrics found" : message, status, lw), lx, Baseline(status, midY), status);
         }
-        for (int i = 0; i < f.Lines.Count; i++)
+
+        if (hasSyncedLines)
         {
-            int d = i - f.LyricIndex;
-            if (d < -4 || d > 4) continue;
-
-            // stagger: nearer rows appear first as the page reveals
-            float delay = Math.Abs(d) * 0.14f;
-            float reveal = Math.Clamp((f.LyricsReveal - delay) / Math.Max(0.001f, 1f - delay), 0f, 1f);
-            if (reveal <= 0.01f) continue;
-
-            float y = midY + d * rowH - f.LyricScroll + 7 * s;
-            string row = Clip(f.Lines[i], P(_bold, 17.5f * s, White), lw);
-            float rx = lx + slide * (1 - reveal);
-
-            if (d == 0)
+            // Render synced lyric lines into an offscreen layer so we can softly dissolve
+            // entering/exiting rows at the top and bottom edges (Apple Music / Spicy Lyrics mask).
+            c.SaveLayer(clipRect, null);
+            for (int i = 0; i < f.Lines.Count; i++)
             {
-                // Spicy's state alpha: the unsung tail sits near 0.55 while the sung run climbs
-                // to full as the line fades in. That gap is what makes the sweep read as progress.
-                float lit = 0.55f + 0.45f * Math.Clamp(f.LineFade, 0f, 1f);
-                byte unsungA = (byte)(255 * 0.55f * reveal);
-                byte sungA = (byte)(255 * lit * reveal);
-                ActiveLyricLine(c, f, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
-                    f.TintAmount > 0.05f, s, 17.5f * s, lw, _bold);
-            }
-            else if (d == 1 && f.Interlude > 0.5f)
-            {
-                // through an instrumental gap the next line's slot holds the breathing dots
-                byte a = (byte)(255 * reveal);
-                InterludeDots(c, rx, y, f.CatPhase, (f.TintAmount > 0.05f ? accent : White).WithAlpha(a), s);
-            }
-            else
-            {
-                // Depth of field: rows further from the active line soften a little, and a row
-                // already sung (above) sits darker than one still coming (below) - the page
-                // leans forward without ever out-shining the active line.
-                float depth = Math.Abs(d) == 1 ? 0.62f : Math.Abs(d) == 2 ? 0.43f : 0.27f;
-                if (d < 0) depth *= 0.82f;
-                byte a = (byte)(255 * depth * reveal);
-                if (a == 0) continue;
+                int d = i - f.LyricIndex;
+                if (d < -4 || d > 4) continue;
 
-                using var far = new SKPaint
+                // stagger: nearer rows appear first as the page reveals
+                float delay = Math.Abs(d) * 0.14f;
+                float reveal = Math.Clamp((f.LyricsReveal - delay) / Math.Max(0.001f, 1f - delay), 0f, 1f);
+                if (reveal <= 0.01f) continue;
+
+                float y = midY + d * rowH - f.LyricScroll + 7 * s;
+                string row = Clip(f.Lines[i], P(_bold, 17.5f * s, White), lw);
+                float rx = lx + slide * (1 - reveal);
+
+                if (d == 0)
                 {
-                    IsAntialias = true, Typeface = _bold, TextSize = 17.5f * s,
-                    Color = new SKColor(255, 255, 255, a)
-                };
-                int steps = Math.Abs(d) - 1;
-                if (steps > 0) far.ImageFilter = SKImageFilter.CreateBlur(0.7f * steps * s, 0.7f * steps * s);
-                c.DrawText(row, rx, y, far);
+                    // Spicy's state alpha: the unsung tail sits near 0.50 while the sung run climbs
+                    // to full brightness as the line fades in.
+                    float lit = 0.55f + 0.45f * Math.Clamp(f.LineFade, 0f, 1f);
+                    byte unsungA = (byte)(255 * 0.50f * reveal);
+                    byte sungA = (byte)(255 * lit * reveal);
+                    ActiveLyricLine(c, f, row, rx, y, unsungA, sungA, f.Karaoke, f.LineGlow, accent,
+                        f.TintAmount > 0.05f, s, 17.5f * s, lw, _bold);
+                }
+                else if (d == 1 && f.Interlude > 0.5f)
+                {
+                    // through an instrumental gap the next line's slot holds the breathing dots
+                    byte a = (byte)(255 * reveal);
+                    InterludeDots(c, rx, y, f.CatPhase, (f.TintAmount > 0.05f ? accent : White).WithAlpha(a), s);
+                }
+                else
+                {
+                    // Spicy-style depth of field: upcoming rows read slightly brighter than
+                    // already-sung rows above, with gentle progressive blur on distant rows.
+                    float depth = Math.Abs(d) == 1 ? 0.58f : Math.Abs(d) == 2 ? 0.40f : 0.24f;
+                    if (d < 0) depth *= 0.80f;
+                    byte a = (byte)(255 * depth * reveal);
+                    if (a == 0) continue;
+
+                    using var far = new SKPaint
+                    {
+                        IsAntialias = true, Typeface = _bold, TextSize = 16.5f * s,
+                        Color = new SKColor(255, 255, 255, a)
+                    };
+                    int steps = Math.Abs(d) - 1;
+                    if (steps > 0) far.ImageFilter = SKImageFilter.CreateBlur(0.65f * steps * s, 0.65f * steps * s);
+                    c.DrawText(row, rx, y, far);
+                }
+
+                if (d == 0 && reveal > 0.5f)
+                {
+                    var markColor = f.TintAmount > 0.05f ? accent : White;
+                    if (f.LineGlow > 0.02f)
+                        Glow(c, lx - 10 * s, y - 5 * s, 20 * s, markColor, 0.40f * f.LineGlow, s);
+                    byte aa = (byte)(225 * reveal * Math.Clamp(f.LineFade, 0f, 1f));
+                    using var mark = new SKPaint { IsAntialias = true, Color = markColor.WithAlpha(aa) };
+                    c.DrawRoundRect(new SKRect(lx - 11.5f * s, y - 12.5f * s, lx - 8.7f * s, y + 1.5f * s), 1.4f * s, 1.4f * s, mark);
+                }
             }
 
-            if (d == 0 && reveal > 0.5f)
+            // Soft top & bottom fade-out mask for the scrolling lyric viewport
+            using var fadeMask = new SKPaint
             {
-                if (f.LineGlow > 0.02f)
-                    Glow(c, lx - 10 * s, y - 5 * s, 22 * s,
-                        f.TintAmount > 0.05f ? accent : new SKColor(255, 255, 255),
-                        0.35f * f.LineGlow, s);
-                byte aa = (byte)(200 * reveal * Math.Clamp(f.LineFade, 0f, 1f));
-                using var mark = new SKPaint
-                {
-                    IsAntialias = true, StrokeCap = SKStrokeCap.Round,
-                    Color = f.TintAmount > 0.05f ? accent.WithAlpha(aa) : new SKColor(255, 255, 255, aa)
-                };
-                c.DrawLine(lx - 10 * s, y - 11 * s, lx - 10 * s, y + 1 * s, mark);
-            }
+                BlendMode = SKBlendMode.DstIn,
+                Shader = SKShader.CreateLinearGradient(
+                    new SKPoint(0, clipTop), new SKPoint(0, clipBottom),
+                    new[] { SKColors.Transparent, SKColors.White, SKColors.White, SKColors.Transparent },
+                    new[] { 0f, 0.16f, 0.84f, 1f },
+                    SKShaderTileMode.Clamp)
+            };
+            c.DrawRect(clipRect, fadeMask);
+            c.Restore();
         }
+
+        if (!string.IsNullOrWhiteSpace(f.LyricsCredit))
+            DrawLyricsCredit(c, f.LyricsCredit, lx, bottom - pad - 4 * s, lw, s);
         c.Restore();
     }
 
@@ -483,10 +531,13 @@ internal sealed class IslandRenderer : IDisposable
             bool hot = f.MenuHover == i;
             if (hot)
             {
-                using var hl = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x10) };
-                c.DrawRoundRect(new SKRect(row.Left, y + 1 * s, row.Right, y + rowH - 1 * s), 8 * s, 8 * s, hl);
+                var hlRect = new SKRect(row.Left, y + 1 * s, row.Right, y + rowH - 1 * s);
+                using var hl = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x15) };
+                c.DrawRoundRect(hlRect, 8 * s, 8 * s, hl);
+                using var hlRim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 0.8f * s, Color = new SKColor(255, 255, 255, 0x1E) };
+                c.DrawRoundRect(hlRect, 8 * s, 8 * s, hlRim);
                 using var mark = new SKPaint { IsAntialias = true, Color = accent };
-                c.DrawRoundRect(new SKRect(row.Left + 3 * s, row.MidY - 7 * s, row.Left + 5 * s, row.MidY + 7 * s), 1 * s, 1 * s, mark);
+                c.DrawRoundRect(new SKRect(row.Left + 3 * s, row.MidY - 7 * s, row.Left + 5.4f * s, row.MidY + 7 * s), 1.2f * s, 1.2f * s, mark);
             }
 
             var iconColor = hot ? White : new SKColor(255, 255, 255, 175);
@@ -560,7 +611,7 @@ internal sealed class IslandRenderer : IDisposable
         }
 
         float bx0 = ix + 26 * s, bx1 = xr - 62 * s;
-        Progress(c, bx0, cy, bx1 - bx0, s, Math.Clamp(f.Volume, 0, 1));
+        Progress(c, bx0, cy, bx1 - bx0, s, Math.Clamp(f.Volume, 0, 1), AccentOf(f), f.TintAmount > 0.05f ? f.TintAmount : 0.6f);
 
         var pct = P(_semi, 12 * s, White);
         string label = f.VolumeMuted ? "Mute" : $"{Math.Round(f.Volume * 100)}%";
@@ -571,7 +622,7 @@ internal sealed class IslandRenderer : IDisposable
     /// is open. The list is 5 x 22 DIP and sits between the lyrics row and the stepper, so the
     /// stepper offset and the body height move by the same amount - <see cref="SettingsHeightPx"/>
     /// grows with it and the overlay window is resized to match, or Back is clipped.</summary>
-    internal const float SettingsSourceListShift = 106f;
+    internal const float SettingsSourceListShift = 128f;
 
     /// <summary>Settings body height (in DIP): title + version pill, two slider rows, the accent
     /// strip, the lyrics row, the monitor stepper, and Back. The closed body is 264; opening the
@@ -726,24 +777,42 @@ internal sealed class IslandRenderer : IDisposable
         c.DrawText(valueText, ix1 - value.MeasureText(valueText), Baseline(value, y + 8 * s), value);
 
         float trackY = y + 21 * s;
-        float r = 5 * s;
+        float r = 5.5f * s;
         v01 = Math.Clamp(v01, 0f, 1f);
-        var track = new SKRect(ix0 + r, trackY - 2.5f * s, ix1 - r, trackY + 2.5f * s);
-        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x1E) })
-            c.DrawRoundRect(track, 2.5f * s, 2.5f * s, bg);
+        var track = new SKRect(ix0 + r, trackY - 2.6f * s, ix1 - r, trackY + 2.6f * s);
+        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x22) })
+            c.DrawRoundRect(track, 2.6f * s, 2.6f * s, bg);
 
         float kx = track.Left + v01 * track.Width;
-        using (var fill = new SKPaint { IsAntialias = true, Color = accent.WithAlpha(230) })
-            c.DrawRoundRect(new SKRect(track.Left, track.Top, kx, track.Bottom), 2.5f * s, 2.5f * s, fill);
-        using (var kb = new SKPaint { IsAntialias = true, Color = new SKColor(10, 11, 14) })
-            c.DrawCircle(kx, trackY, r, kb);
-        using (var kr = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.6f * s, Color = White })
-            c.DrawCircle(kx, trackY, r - 1 * s, kr);
+        using (var fill = new SKPaint
+        {
+            IsAntialias = true,
+            Shader = SKShader.CreateLinearGradient(
+                new SKPoint(track.Left, 0), new SKPoint(Math.Max(track.Left + 1, kx), 0),
+                new[] { accent.WithAlpha(210), Mix(White, accent, 0.55f).WithAlpha(245) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp)
+        })
+            c.DrawRoundRect(new SKRect(track.Left, track.Top, kx, track.Bottom), 2.6f * s, 2.6f * s, fill);
+        using (var halo = new SKPaint { IsAntialias = true, Color = accent.WithAlpha(0x38) })
+            c.DrawCircle(kx, trackY, r + 2.4f * s, halo);
+        using (var kb = new SKPaint { IsAntialias = true, Color = White })
+            c.DrawCircle(kx, trackY, r - 0.6f * s, kb);
+        using (var innerDot = new SKPaint { IsAntialias = true, Color = accent.WithAlpha(235) })
+            c.DrawCircle(kx, trackY, 1.8f * s, innerDot);
 
         // rows are thin; a drag anywhere across the track band (or the label line) takes hold
         var area = new SKRect(ix0, y, ix1, trackY + 12 * s);
         if (isScale) hit.SettingsScale = area; else hit.SettingsOpacity = area;
         return trackY + 14 * s;
+    }
+
+    internal static bool ContainsLyricsCredit(IslandFrame frame) =>
+        frame.LyricsKind == LyricsKind.Synced && !string.IsNullOrWhiteSpace(frame.LyricsCredit);
+
+    private void DrawLyricsCredit(SKCanvas c, string credit, float x, float y, float maxWidth, float scale)
+    {
+        var paint = P(_med, 8.5f * scale, new SKColor(255, 255, 255, 145));
+        c.DrawText(Clip("Source: " + credit, paint, maxWidth), x, y, paint);
     }
 
     internal static string LyricsStatusText(LyricsKind kind, bool loading) => LyricsPresentation.StatusText(kind, loading);
@@ -752,7 +821,7 @@ internal sealed class IslandRenderer : IDisposable
     /// enum's own order is a persistence detail and deliberately says nothing about the UI.</summary>
     internal static readonly LyricsSource[] LyricsSourceOrder =
     {
-        LyricsSource.Auto, LyricsSource.Local, LyricsSource.Ttml, LyricsSource.Lrclib, LyricsSource.None,
+        LyricsSource.Auto, LyricsSource.Local, LyricsSource.Spicy, LyricsSource.Ttml, LyricsSource.Lrclib, LyricsSource.None,
     };
 
     internal static string LyricsSourceLabel(LyricsSource source) => source switch
@@ -761,6 +830,7 @@ internal sealed class IslandRenderer : IDisposable
         LyricsSource.Lrclib => "LRCLIB",
         LyricsSource.Local => "Local",
         LyricsSource.Ttml => "TTML",
+        LyricsSource.Spicy => "Spicy API",
         LyricsSource.None => "Off",
         _ => "Auto",
     };
@@ -906,15 +976,12 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         for (int i = 0; i < words.Count; i++)
         {
             var wd = words[i];
-            // Each word already carries its own source separator (LRC keeps it, TTML folds it
-            // onto the word, CJK has none), so the word's own measure is the whole advance.
-            // Adding a space on top would double every gap and push the run past the width the
-            // surface measured the line at - which is exactly how a line that fits would end up
-            // ellipsised in the pill.
             float ww = probe.MeasureText(wd.Text);
             if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
             if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
-            DrawWord(c, f, wd, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size, tf);
+            WordVisualState? springState = f.WordStates != null && i < f.WordStates.Count
+                ? f.WordStates[i] : null;
+            DrawWord(c, f, wd, springState, cx, baseY, ww, f.WordKaraoke, unsungA, sungA, accent, tinted, s, size, tf);
             cx += ww;
             if (i + 1 < words.Count && !EndsInSpace(wd.Text) && !StartsInSpace(words[i + 1].Text))
                 cx += space;                                                   // only when the source has none
@@ -936,53 +1003,104 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     /// <summary>One word of the active line: the unsung form, then the sung run clipped to this
     /// word's own progress, with the Spicy soft band on the leading edge. The word in flight
     /// lifts and blooms by `sin(pi*p)` of its own span.</summary>
-    private void DrawWord(SKCanvas c, IslandFrame f, LyricWordSpan word, float x, float baseY,
-        float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s,
+    internal static float WordReveal(float karaoke, LyricWordSpan word)
+    {
+        if (word.To <= word.From) return karaoke >= word.To ? 1f : 0f;
+        return Math.Clamp((karaoke - word.From) / (word.To - word.From), 0f, 1f);
+    }
+
+    private void DrawWord(SKCanvas c, IslandFrame f, LyricWordSpan word, WordVisualState? springState,
+        float x, float baseY, float w, float karaoke, byte unsungA, byte sungA, SKColor accent, bool tinted, float s,
         float size, SKTypeface tf)
     {
         if (w <= 0.5f || string.IsNullOrEmpty(word.Text)) return;
 
-        float p = word.To > word.From
-            ? (karaoke - word.From) / (word.To - word.From)
-            : (karaoke >= word.To ? 1f : 0f);
-        p = Math.Clamp(p, 0f, 1f);
+        float p = WordReveal(karaoke, word);
 
-        float pop = f.Animate && p > 0f && p < 1f ? MathF.Sin(MathF.PI * p) : 0f;
-        float lift = -1.5f * pop * s;
-        float y = baseY + lift;
-
-        using (var dim = new SKPaint
+        float scale = 1f;
+        float yOffsetPx = 0f;
+        float wordGlow = 0f;
+        if (f.Animate)
         {
-            IsAntialias = true, Typeface = tf, TextSize = size,
-            Color = new SKColor(255, 255, 255, unsungA)
-        })
-            c.DrawText(word.Text, x, y, dim);
+            // Compact surfaces (collapsed pill, 13px) use a gentler scale/lift envelope so
+            // words stay vertically balanced inside the 36 DIP pill; expanded lyrics get the
+            // full Spicy Lyrics spring pop.
+            bool compact = size < 15f * s;
+            float motionMul = compact ? 0.45f : 1f;
+            if (springState is { } st)
+            {
+                scale = 1f + (Math.Clamp(st.Scale, 0.90f, 1.10f) - 1f) * motionMul;
+                yOffsetPx = st.YOffset * size * motionMul;
+                wordGlow = Math.Clamp(st.Glow, 0f, 1.2f);
+            }
+            else
+            {
+                scale = 1f + (SpicyCurves.ScaleAt(p) - 1f) * motionMul;
+                yOffsetPx = SpicyCurves.YOffsetAt(p) * size * motionMul;
+                wordGlow = SpicyCurves.GlowAt(p);
+            }
+        }
 
-        if (p <= 0f) return;
-
-        if (pop > 0.02f)
+        float y = baseY + yOffsetPx;
+        bool applyScale = f.Animate && MathF.Abs(scale - 1f) > 0.002f;
+        if (applyScale)
         {
+            c.Save();
+            float pivotX = x + w * 0.5f;
+            float pivotY = y - size * 0.32f;
+            c.Translate(pivotX, pivotY);
+            c.Scale(scale, scale);
+            c.Translate(-pivotX, -pivotY);
+        }
+
+        if (wordGlow > 0.02f)
+        {
+            float sigma = (3f + 7f * wordGlow) * 0.5f * s;
+            byte glowA = (byte)Math.Clamp(255 * 0.42f * wordGlow, 0f, 255f);
             using var bloom = new SKPaint
             {
                 IsAntialias = true, Typeface = tf, TextSize = size,
-                Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.4f * pop)),
-                ImageFilter = SKImageFilter.CreateBlur(size * 0.16f, size * 0.16f)
+                Color = (tinted ? accent : White).WithAlpha(glowA),
+                ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
             c.DrawText(word.Text, x, y, bloom);
         }
 
-        float revealW = p * w;
-        float band = Math.Clamp(w * 0.35f, size * 0.35f, size * 1.6f);
-        using var sung = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
-        sung.Shader = SKShader.CreateLinearGradient(
-            new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
-            new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
-            new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+        if (p <= 0f)
+        {
+            using var dim = new SKPaint
+            {
+                IsAntialias = true, Typeface = tf, TextSize = size,
+                Color = new SKColor(255, 255, 255, unsungA)
+            };
+            c.DrawText(word.Text, x, y, dim);
+        }
+        else if (p >= 1f)
+        {
+            using var full = new SKPaint
+            {
+                IsAntialias = true, Typeface = tf, TextSize = size,
+                Color = new SKColor(255, 255, 255, sungA)
+            };
+            c.DrawText(word.Text, x, y, full);
+        }
+        else
+        {
+            // Spicy Lyrics full-pass soft gradient sweep: the transition band glides from
+            // (-band .. 0) at p=0 to (w .. w + band) at p=1 so every letter starts dim,
+            // lights up silkily across the gradient edge, and finishes at 100% sungA.
+            float band = Math.Clamp(w * 0.30f, size * 0.30f, size * 1.4f);
+            float head = x + p * (w + band);
+            float tail = head - band;
+            using var sweep = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
+            sweep.Shader = SKShader.CreateLinearGradient(
+                new SKPoint(tail, 0f), new SKPoint(head, 0f),
+                new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp);
+            c.DrawText(word.Text, x, y, sweep);
+        }
 
-        c.Save();
-        c.ClipRect(new SKRect(x, y - size * 1.6f, x + revealW, y + size * 0.7f));
-        c.DrawText(word.Text, x, y, sung);
-        c.Restore();
+        if (applyScale) c.Restore();
     }
 
     /// <summary>The three breathing dots Spicy shows through an instrumental gap. They take the
@@ -990,13 +1108,26 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     /// <paramref name="phase"/> is a free-running seconds clock.</summary>
     private static void InterludeDots(SKCanvas c, float x, float y, float phase, SKColor color, float s)
     {
-        float r = 3.1f * s, gap = 11 * s;
+        float r = 3.2f * s, gap = 12 * s;
         for (int i = 0; i < 3; i++)
         {
-            float k = 0.5f + 0.5f * MathF.Sin(phase * 2.1f - i * 0.75f);   // a wave running left to right
-            byte a = (byte)(255 * (0.18f + 0.62f * k));
+            float k = 0.5f + 0.5f * MathF.Sin(phase * 2.4f - i * 0.85f);   // wave running left to right
+            float dotScale = 0.78f + 0.30f * k;
+            float lift = -2.2f * s * k;
+            byte a = (byte)(255 * (0.24f + 0.72f * k));
+            float dcx = x + i * gap, dcy = y - r + lift;
+            if (k > 0.25f)
+            {
+                using var halo = new SKPaint
+                {
+                    IsAntialias = true,
+                    Color = color.WithAlpha((byte)(255 * 0.35f * k)),
+                    ImageFilter = SKImageFilter.CreateBlur(3f * s, 3f * s)
+                };
+                c.DrawCircle(dcx, dcy, r * dotScale * 1.25f, halo);
+            }
             using var dot = new SKPaint { IsAntialias = true, Color = color.WithAlpha(a) };
-            c.DrawCircle(x + i * gap, y - r - 1.2f * s * k, r * (1f + 0.12f * k), dot);
+            c.DrawCircle(dcx, dcy, r * dotScale, dot);
         }
     }
 
@@ -1014,8 +1145,6 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         float g = Math.Clamp(glow, 0f, 1f);
         if (g > 0.01f)
         {
-            // Spicy emits `shadowBlur = 4 + 8g` px at `shadowAlpha = g * 50%`; Skia wants a
-            // sigma, so the px blur is halved. The bloom is drawn behind the full line.
             float sigma = (4f + 8f * g) * 0.5f * s;
             using var bloom = new SKPaint
             {
@@ -1026,30 +1155,37 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             c.DrawText(text, x, baseY, bloom);
         }
 
-        // unsung remainder
-        using (var dim = new SKPaint
+        float p = Math.Clamp(karaoke, 0f, 1f);
+        if (p <= 0.001f)
         {
-            IsAntialias = true, Typeface = tf, TextSize = size,
-            Color = new SKColor(255, 255, 255, unsungA)
-        })
+            using var dim = new SKPaint
+            {
+                IsAntialias = true, Typeface = tf, TextSize = size,
+                Color = new SKColor(255, 255, 255, unsungA)
+            };
             c.DrawText(text, x, baseY, dim);
+            return;
+        }
+        if (p >= 0.999f)
+        {
+            using var full = new SKPaint
+            {
+                IsAntialias = true, Typeface = tf, TextSize = size,
+                Color = new SKColor(255, 255, 255, sungA)
+            };
+            c.DrawText(text, x, baseY, full);
+            return;
+        }
 
-        float revealW = Math.Clamp(karaoke, 0f, 1f) * w;
-        if (revealW <= 0.5f) return;
-
-        // Soft leading edge: full brightness left of the band, easing to the unsung alpha at the
-        // sweep head. Spicy gives each *word* a 20% band; mapped onto a line it is clamped small.
-        float band = Math.Clamp(w * 0.10f, size * 0.5f, size * 2.6f);
+        float band = Math.Clamp(w * 0.14f, size * 0.6f, size * 2.6f);
+        float head = x + p * (w + band);
+        float tail = head - band;
         using var sung = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
         sung.Shader = SKShader.CreateLinearGradient(
-            new SKPoint(x + revealW - band, 0f), new SKPoint(x + revealW, 0f),
+            new SKPoint(tail, 0f), new SKPoint(head, 0f),
             new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
             new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-
-        c.Save();
-        c.ClipRect(new SKRect(x, baseY - size * 1.6f, x + revealW, baseY + size * 0.7f));
         c.DrawText(text, x, baseY, sung);
-        c.Restore();
     }
 
     private static string Clip(string text, SKPaint paint, float maxW)
@@ -1062,6 +1198,37 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             if (paint.MeasureText(text[..mid] + "\u2026") <= maxW) lo = mid; else hi = mid - 1;
         }
         return text[..lo] + "\u2026";
+    }
+
+    /// <summary>Subtle frosted album-art ambiance blended deeply into expanded glass surfaces
+    /// (inspired by Spicy Lyrics DynamicBG & Apple Music), strictly dimmed so white text stays crisp.</summary>
+    private static void DrawAmbientBackdrop(SKCanvas c, SKPath path, float w, float h, float s, float x0, IslandFrame f)
+    {
+        if (f.Cover == null || f.TintAmount <= 0.02f) return;
+        c.Save();
+        c.ClipPath(path, SKClipOperation.Intersect, true);
+        float alpha = Math.Clamp(0.20f * f.TintAmount, 0f, 0.24f);
+        using (var bg = new SKPaint
+        {
+            IsAntialias = true,
+            Color = new SKColor(255, 255, 255, (byte)(255 * alpha)),
+            ImageFilter = SKImageFilter.CreateBlur(26 * s, 26 * s)
+        })
+        {
+            // Enlarge & offset the cover art so rich color washes diagonally across the island
+            var dest = new SKRect(x0 - w * 0.18f, -h * 0.65f, x0 + w * 1.12f, h * 1.45f);
+            c.DrawImage(f.Cover, dest, bg);
+        }
+        // Soft dark scrim guarantees high contrast over bright album artwork
+        using (var scrim = new SKPaint
+        {
+            IsAntialias = true,
+            Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0, h),
+                new[] { new SKColor(6, 7, 10, 120), new SKColor(4, 5, 7, 175) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp)
+        })
+            c.DrawRect(new SKRect(x0, 0, x0 + w, h), scrim);
+        c.Restore();
     }
 
     private void DrawWash(SKCanvas c, SKPath path, float w, float h, float s, float x0, IslandFrame f)
@@ -1166,11 +1333,13 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
     private static void Shadow(SKCanvas c, SKPath path, float s)
     {
-        float[] wd = { 7, 13, 20, 28 };
-        float[] al = { 0.05f, 0.034f, 0.022f, 0.012f };
-        for (int i = 0; i < wd.Length; i++)
-            using (var p = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = wd[i] * s, Color = new SKColor(0, 0, 0, (byte)(al[i] * 255)) })
-                c.DrawPath(path, p);
+        using var drop = new SKPaint
+        {
+            IsAntialias = true,
+            Color = new SKColor(0, 0, 0, 130),
+            ImageFilter = SKImageFilter.CreateDropShadowOnly(0, 5 * s, 10 * s, 10 * s, new SKColor(0, 0, 0, 145))
+        };
+        c.DrawPath(path, drop);
     }
 
     internal static SKPath BuildPath(float xl, float xr, float flare, float rb, float h, float top = 0)
@@ -1233,14 +1402,19 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         c.DrawImage(logo, new SKRect(cx - d / 2f, cy - d / 2f, cx + d / 2f, cy + d / 2f));
     }
 
-    private void CoverRounded(SKCanvas c, IslandFrame f, float x, float y, float size, float r, float s)
+    private void CoverRounded(SKCanvas c, IslandFrame f, float x, float y, float size, float r, float s, SKColor? glowColor = null)
     {
         var rect = new SKRect(x, y, x + size, y + size);
         using var rr = new SKRoundRect(rect, r);
 
-        // a soft drop shadow grounds the artwork against the body
-        using (var shadow = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 90) })
-            c.DrawRoundRect(new SKRect(x, y + 3 * s, x + size, y + size + 3 * s), r, r, shadow);
+        // soft diffused drop shadow + optional colored ambient glow grounds the artwork
+        using (var shadow = new SKPaint
+        {
+            IsAntialias = true,
+            Color = glowColor is { } gc ? gc.WithAlpha(75) : new SKColor(0, 0, 0, 120),
+            ImageFilter = SKImageFilter.CreateBlur(8 * s, 8 * s)
+        })
+            c.DrawRoundRect(new SKRect(x, y + 4 * s, x + size, y + size + 4 * s), r, r, shadow);
 
         if (f.Cover != null)
         {
@@ -1256,15 +1430,15 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             inner = new SKPaint
             {
-                IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.5f * s,
-                Shader = SKShader.CreateLinearGradient(new SKPoint(0, y), new SKPoint(0, y + size * 0.5f),
-                    new[] { new SKColor(255, 255, 255, 70), SKColors.Transparent }, new[] { 0f, 1f }, SKShaderTileMode.Clamp)
+                IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.4f * s,
+                Shader = SKShader.CreateLinearGradient(new SKPoint(0, y), new SKPoint(0, y + size * 0.55f),
+                    new[] { new SKColor(255, 255, 255, 85), SKColors.Transparent }, new[] { 0f, 1f }, SKShaderTileMode.Clamp)
             };
             _coverSheenCache[sheenKey] = inner;
         }
         c.DrawRoundRect(new SKRect(x + 0.75f * s, y + 0.75f * s, x + size - 0.75f * s, y + size - 0.75f * s), r, r, inner);
 
-        using var stroke = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = s, Color = new SKColor(255, 255, 255, 0x24) };
+        using var stroke = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = s, Color = new SKColor(255, 255, 255, 0x2E) };
         c.DrawRoundRect(rr, stroke);
     }
 
@@ -1335,53 +1509,77 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     private static void Progress(SKCanvas c, float x, float y, float w, float s, float p,
         SKColor? accent = null, float accentAmt = 0f)
     {
-        float h = 3 * s;
-        using var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x2E) };
+        float h = 3.6f * s;
+        using var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x28) };
         c.DrawRoundRect(new SKRect(x, y - h / 2, x + w, y + h / 2), h / 2, h / 2, bg);
 
         float pw = w * Math.Clamp(p, 0f, 1f);
         if (pw < 0.5f) return;
 
-        var fill = accent != null && accentAmt > 0.03f
-            ? Mix(White, accent.Value, Math.Clamp(accentAmt, 0f, 1f) * 0.8f)
-            : new SKColor(245, 245, 248);
-        using var fg = new SKPaint { IsAntialias = true, Color = fill };
+        bool useAccent = accent != null && accentAmt > 0.03f;
+        var fillStart = useAccent ? accent!.Value.WithAlpha(220) : new SKColor(215, 220, 232);
+        var fillEnd = useAccent ? Mix(White, accent!.Value, Math.Clamp(accentAmt, 0f, 1f) * 0.45f) : White;
+        using var fg = new SKPaint
+        {
+            IsAntialias = true,
+            Shader = SKShader.CreateLinearGradient(
+                new SKPoint(x, 0), new SKPoint(x + Math.Max(1f, pw), 0),
+                new[] { fillStart, fillEnd }, new[] { 0f, 1f }, SKShaderTileMode.Clamp)
+        };
         c.DrawRoundRect(new SKRect(x, y - h / 2, x + pw, y + h / 2), h / 2, h / 2, fg);
 
-        // knob, with a dark rim so it reads on light album tints too
-        using (var rim = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 70) })
+        // soft glowing halo + crisp white knob
+        if (useAccent)
+        {
+            using var halo = new SKPaint { IsAntialias = true, Color = accent!.Value.WithAlpha(0x4A) };
+            c.DrawCircle(x + pw, y, 6.2f * s, halo);
+        }
+        using (var rim = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 80) })
             c.DrawCircle(x + pw, y, 4.6f * s, rim);
         using var knob = new SKPaint { IsAntialias = true, Color = White };
-        c.DrawCircle(x + pw, y, 3.6f * s, knob);
+        c.DrawCircle(x + pw, y, 3.8f * s, knob);
     }
 
     private static void Hover(SKCanvas c, bool on, float cx, float cy, float r, float s)
     {
         if (!on) return;
-        using var p = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x18) };
-        c.DrawCircle(cx, cy, r + 6 * s, p);
+        using var p = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x1A) };
+        c.DrawCircle(cx, cy, r + 5 * s, p);
+        using var rim = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 0.9f * s, Color = new SKColor(255, 255, 255, 0x22) };
+        c.DrawCircle(cx, cy, r + 5 * s, rim);
     }
 
     private static void Button(SKCanvas c, float cx, float cy, float d, bool playing, float s, bool hover)
     {
         float r = d / 2f;
 
-        using (var shade = new SKPaint { IsAntialias = true, Color = new SKColor(0, 0, 0, 80) })
-            c.DrawCircle(cx, cy + 2 * s, r, shade);
+        using (var shade = new SKPaint
+        {
+            IsAntialias = true, Color = new SKColor(0, 0, 0, 100),
+            ImageFilter = SKImageFilter.CreateBlur(5 * s, 5 * s)
+        })
+            c.DrawCircle(cx, cy + 3 * s, r, shade);
 
         if (hover)
-            using (var halo = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x1F) })
+            using (var halo = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x22) })
                 c.DrawCircle(cx, cy, r + 5 * s, halo);
 
-        using (var bg = new SKPaint { IsAntialias = true, Color = hover ? SKColors.White : new SKColor(242, 243, 247) })
+        using (var bg = new SKPaint
+        {
+            IsAntialias = true,
+            Shader = SKShader.CreateLinearGradient(
+                new SKPoint(cx, cy - r), new SKPoint(cx, cy + r),
+                new[] { White, hover ? new SKColor(246, 247, 250) : new SKColor(232, 235, 242) },
+                new[] { 0f, 1f }, SKShaderTileMode.Clamp)
+        })
             c.DrawCircle(cx, cy, r, bg);
 
         using var ink = new SKPaint { IsAntialias = true, Color = new SKColor(12, 13, 17) };
         if (playing)
         {
-            float bh = 15 * s, bw = 4 * s;
-            c.DrawRoundRect(new SKRect(cx - 6 * s, cy - bh / 2, cx - 6 * s + bw, cy + bh / 2), 1.4f * s, 1.4f * s, ink);
-            c.DrawRoundRect(new SKRect(cx + 2 * s, cy - bh / 2, cx + 2 * s + bw, cy + bh / 2), 1.4f * s, 1.4f * s, ink);
+            float bh = 15 * s, bw = 4.2f * s;
+            c.DrawRoundRect(new SKRect(cx - 6.2f * s, cy - bh / 2, cx - 6.2f * s + bw, cy + bh / 2), 1.8f * s, 1.8f * s, ink);
+            c.DrawRoundRect(new SKRect(cx + 2 * s, cy - bh / 2, cx + 2 * s + bw, cy + bh / 2), 1.8f * s, 1.8f * s, ink);
         }
         else
         {

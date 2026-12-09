@@ -242,8 +242,11 @@ internal static class SelfTest
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Lrclib), "LRCLIB", "lyrics source: LRCLIB label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Local), "Local", "lyrics source: local label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Ttml), "TTML", "lyrics source: TTML label");
+        Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.Spicy), "Spicy API", "lyrics source: Spicy label");
         Eq(IslandRenderer.LyricsSourceLabel(LyricsSource.None), "Off", "lyrics source: off label");
-        Eq(IslandRenderer.LyricsSourceOrder.Length, 5, "lyrics source picker: five entries");
+        Eq(IslandRenderer.LyricsSourceOrder.Length, 6, "lyrics source picker: six entries");
+        Eq(IslandRenderer.LyricsSourceOrder[2], LyricsSource.Spicy, "lyrics source picker: Spicy option order");
+        Eq(IslandRenderer.SettingsSourceListShift, 128f, "settings: six source rows fit without overlap");
         Eq(IslandRenderer.SettingsHeightPx(true),
            IslandRenderer.SettingsHeightPx() + IslandRenderer.SettingsSourceListShift,
            "settings: the open source list grows the body by the rows it pushes down");
@@ -283,6 +286,159 @@ internal static class SelfTest
         Eq(settings.Accent, AccentMode.Album, "settings: invalid accent defaults");
         Eq(settings.LyricsSource, LyricsSource.Auto, "settings: invalid lyrics source defaults");
         Eq(settings.HorizontalAlign, HorizontalAlign.Center, "settings: invalid alignment defaults");
+
+        // ---- karaoke spans: normalized line positions map to the active word cleanly ----
+        var karaokeWords = LrclibProvider.WordSpans(
+            new LrcLine(TimeSpan.FromSeconds(10), "one two", new[]
+            {
+                new LrcWord("one ", TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10.5)),
+                new LrcWord("two", TimeSpan.FromSeconds(10.5), TimeSpan.FromSeconds(11)),
+            }, TimeSpan.FromSeconds(11)), TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(11));
+        Eq(karaokeWords.Count, 2, "karaoke: source word timestamps produce two spans");
+        Eq(karaokeWords[0].From, 0f, "karaoke: first source word begins at line origin");
+        Eq(karaokeWords[0].To, 0.5f, "karaoke: first source word ends at its source time");
+        Eq(IslandRenderer.WordReveal(0.25f, karaokeWords[0]), 0.5f,
+           "karaoke: current word reveal interpolates on its own interval");
+        Eq(IslandRenderer.WordReveal(0.5f, karaokeWords[0]), 1f,
+           "karaoke: previous word stays filled at the next word boundary");
+        Eq(IslandRenderer.WordReveal(0.5f, karaokeWords[1]), 0f,
+           "karaoke: next word starts dim at its exact source time");
+        Eq(IslandRenderer.WordReveal(0.75f, karaokeWords[1]), 0.5f,
+           "karaoke: next word reveal interpolates on source timing");
+        Eq(SkiaMode.WordKaraokeProgressAt(TimeSpan.FromMilliseconds(250),
+              (TimeSpan.Zero, TimeSpan.FromSeconds(1)), karaokeWords), 0.25f,
+           "karaoke: word playhead normalized to whole line window");
+        Eq(SkiaMode.WordKaraokeProgressAt(TimeSpan.FromMilliseconds(750),
+              (TimeSpan.Zero, TimeSpan.FromSeconds(1)), karaokeWords), 0.75f,
+           "karaoke: playhead advances smoothly between word boundaries");
+        var shortBeatWord = LrclibProvider.WordSpans(
+            new LrcLine(TimeSpan.Zero, "a beat", new[]
+            {
+                new LrcWord("a ", TimeSpan.Zero, TimeSpan.FromMilliseconds(80)),
+                new LrcWord("beat", TimeSpan.FromMilliseconds(80), TimeSpan.FromMilliseconds(400)),
+            }, TimeSpan.FromMilliseconds(400)), TimeSpan.Zero, TimeSpan.FromMilliseconds(400));
+        Eq(shortBeatWord[0].To, 0.2f, "karaoke: short source word is not stretched to default minimum");
+        var clippedWord = LrclibProvider.WordSpans(
+            new LrcLine(TimeSpan.Zero, "one two", new[]
+            {
+                new LrcWord("one ", TimeSpan.Zero, TimeSpan.FromSeconds(3)),
+                new LrcWord("two", TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(4)),
+            }, TimeSpan.FromSeconds(2)), TimeSpan.Zero, TimeSpan.FromSeconds(2));
+        Eq(clippedWord[0].To, clippedWord[1].From, "karaoke: overlapping word ends clipped at next start");
+        Eq(clippedWord[1].To, 1f, "karaoke: word end clipped to stated line end");
+
+        Eq(LrclibProvider.WritableEnd(TimeSpan.Zero, TimeSpan.FromSeconds(1), "short source line",
+              TimeSpan.FromMilliseconds(350)), TimeSpan.FromMilliseconds(350),
+           "karaoke: stated source line end is not forced to estimated minimum");
+
+        Eq(SkiaMode.CorrectTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10)),
+           TimeSpan.FromSeconds(10), "karaoke clock: unchanged SMTC sample does not twitch");
+        Eq(SkiaMode.CorrectTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(9)),
+           TimeSpan.FromSeconds(10), "karaoke clock: stale sample cannot reverse word sweep");
+        Eq(SkiaMode.CorrectTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(10.2)),
+           TimeSpan.FromMilliseconds(10070), "karaoke clock: small forward error is eased");
+        Eq(SkiaMode.CorrectTimelinePosition(TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(20)),
+           TimeSpan.FromMilliseconds(10350), "karaoke clock: large error is bounded per correction");
+
+        Eq(Math.Round(IslandRenderer.LineGlowAt(0f), 5), 0f, "karaoke glow: begins at zero");
+        Eq(Math.Round(IslandRenderer.LineGlowAt(0.5f), 5), 1f, "karaoke glow: peaks at line midpoint");
+        Eq(Math.Round(IslandRenderer.LineGlowAt(1f), 5), 0f, "karaoke glow: fades at line end");
+
+        // ---- Spicy Lyrics analytical spring & curve physics -----------------
+        var sp = new SpicySpring(0f, 1.45f, 0.52f, 1f);
+        for (int k = 0; k < 180; k++) sp.Step(1f / 60f, animate: true);
+        Check(MathF.Abs(sp.Position - 1f) < 0.01f, "spicy spring: underdamped settles to goal");
+
+        var spCrit = new SpicySpring(0f, 1.65f, 1.0f, 1f);
+        for (int k = 0; k < 120; k++) spCrit.Step(1f / 60f, animate: true);
+        Check(MathF.Abs(spCrit.Position - 1f) < 0.005f, "spicy spring: critically damped settles cleanly");
+
+        var spSnap = new SpicySpring(0f, 1.0f, 0.5f, 1f);
+        Eq(spSnap.Step(1f / 60f, animate: false), 1f, "spicy spring: reduced motion snaps immediately");
+
+        Eq(Math.Round(SpicyCurves.ScaleAt(0f), 3), 0.95, "spicy curve: unsung word rests at 0.95 scale");
+        Check(SpicyCurves.ScaleAt(0.7f) > 1.03f, "spicy curve: active word pops above 1.0 at peak");
+        Eq(Math.Round(SpicyCurves.ScaleAt(1f), 3), 1.0, "spicy curve: sung word settles at 1.0 scale");
+        Check(SpicyCurves.ScaleAt(0.7f, emphasized: true) > SpicyCurves.ScaleAt(0.7f, emphasized: false),
+              "spicy curve: held/emphasized word gets stronger scale pop");
+        Check(SpicyCurves.YOffsetAt(0.8f) < 0f, "spicy curve: active word lifts upward");
+        Eq(Math.Round(SpicyCurves.GlowAt(0f), 3), 0.0, "spicy curve: glow starts at 0");
+        Eq(Math.Round(SpicyCurves.GlowAt(0.35f), 3), 1.0, "spicy curve: glow holds at 1 through mid-word");
+        Eq(Math.Round(SpicyCurves.GlowAt(1f), 3), 0.0, "spicy curve: glow fades to 0 at word end");
+
+        // ---- Spicy Lyrics API response parsing -----------------------------
+        using (var searchDoc = System.Text.Json.JsonDocument.Parse("""
+            [{"tier":"exact","ids":{"spotify":"7ajpbW6tBpqUI9foCtwlLw"}},
+             {"tier":"fuzzy","ids":{"spotify":"1VoTe7qVyqyMNLgZpQeugO"}}]
+            """))
+        {
+            Eq(SpicyLyricsProvider.SelectExactSpotifyId(searchDoc.RootElement), "7ajpbW6tBpqUI9foCtwlLw",
+               "Spicy API search: exact tier returns Spotify ID");
+        }
+        using (var fuzzyDoc = System.Text.Json.JsonDocument.Parse("""
+            [{"tier":"close","ids":{"spotify":"7ajpbW6tBpqUI9foCtwlLw"}}]
+            """))
+            Eq(SpicyLyricsProvider.SelectExactSpotifyId(fuzzyDoc.RootElement), null,
+               "Spicy API search: non-exact tier rejected to avoid wrong-version timings");
+        using (var spicyDoc = System.Text.Json.JsonDocument.Parse("""
+            [{"StartTime":1.0,"EndTime":2.0,"Lead":{"StartTime":1.0,"EndTime":2.0,"Syllables":[
+              {"Text":"hel","StartTime":1.0,"EndTime":1.4,"IsPartOfWord":false},
+              {"Text":"lo ","StartTime":1.4,"EndTime":1.6,"IsPartOfWord":true},
+              {"Text":"world","StartTime":1.6,"EndTime":2.0,"IsPartOfWord":false}
+            ]}}]
+            """))
+        {
+            var spicyLines = SpicyLyricsProvider.ParseContent(spicyDoc.RootElement);
+            Eq(spicyLines.Count, 1, "Spicy API: one timed line parsed");
+            Eq(spicyLines[0].Text, "hello world", "Spicy API: syllables rejoined into words and separators preserved");
+            Eq(spicyLines[0].Words?.Count, 2, "Spicy API: word boundaries retained");
+            Eq(Math.Round(spicyLines[0].Words![0].Time.TotalSeconds, 2), 1.0, "Spicy API: source word start retained");
+            Eq(Math.Round(spicyLines[0].Words![0].End!.Value.TotalSeconds, 2), 1.6, "Spicy API: source word end retained");
+            Eq(Math.Round(spicyLines[0].Words![1].Time.TotalSeconds, 2), 1.6, "Spicy API: next source word starts exactly at its cue");
+            Eq(Math.Round(spicyLines[0].Words![1].End!.Value.TotalSeconds, 2), 2.0, "Spicy API: final word end retained");
+            Eq(Math.Round(spicyLines[0].End!.Value.TotalSeconds, 2), 2.0, "Spicy API: source line end retained");
+            Eq(LrclibProvider.WritableEnd(spicyLines[0].Time, TimeSpan.FromSeconds(4), spicyLines[0].Text,
+                  spicyLines[0].End, spicyLines[0].Words![^1].Time), spicyLines[0].End!.Value,
+               "Spicy API karaoke: API line end is kept exactly");
+            var spicySpans = LrclibProvider.WordSpans(spicyLines[0], spicyLines[0].Time, spicyLines[0].End!.Value);
+            Eq(spicySpans[0].From, 0f, "Spicy API karaoke: first word maps to line-relative zero");
+            Eq(spicySpans[0].To, 0.6f, "Spicy API karaoke: first word source end normalized correctly");
+            Eq(IslandRenderer.WordReveal(0.3f, spicySpans[0]), 0.5f,
+               "Spicy API karaoke: source word animates halfway through its source timing");
+            Eq(IslandRenderer.WordReveal(0.6f, spicySpans[1]), 0f,
+               "Spicy API karaoke: following word stays dim at its boundary");
+            Eq(Math.Round(IslandRenderer.WordReveal(0.9f, spicySpans[1]), 2), 0.75,
+               "Spicy API karaoke: final word uses its actual cue end, not a stretched endpoint");
+            Eq(SkiaMode.WordKaraokeProgressAt(spicyLines[0].Time + TimeSpan.FromMilliseconds(300),
+                  (spicyLines[0].Time, spicyLines[0].End!.Value), spicySpans), 0.3f,
+               "Spicy API karaoke: absolute API time maps to relative line playhead");
+            Eq(IslandRenderer.LineGlowAt(SkiaMode.WordKaraokeProgressAt(
+                   spicyLines[0].Time + TimeSpan.FromMilliseconds(500),
+                   (spicyLines[0].Time, spicyLines[0].End!.Value), spicySpans)), 1f,
+               "Spicy API karaoke: line glow peaks at actual source midpoint");
+        }
+        using (var creditDoc = System.Text.Json.JsonDocument.Parse("""
+            {"UploadAttribution":{"Uploader":{"username":"sync-maker","url":"spicylyrics.org/uid/123"},"Maker":{"username":"author","url":"https://spicylyrics.org/uid/456"}}}
+            """))
+        {
+            string credit = SpicyLyricsProvider.FormatAttribution("spicy_lyrics", creditDoc.RootElement);
+            Check(credit.Contains("Spicy Lyrics community sync", StringComparison.Ordinal) &&
+                  credit.Contains("uploaded by sync-maker", StringComparison.Ordinal) &&
+                  credit.Contains("made by author", StringComparison.Ordinal) &&
+                  credit.Contains("https://spicylyrics.org/uid/123", StringComparison.Ordinal),
+                  "Spicy API: provider and community attribution retained");
+            Eq(SpicyLyricsProvider.FormatAttribution("apple_music", creditDoc.RootElement), "Apple Music",
+               "Spicy API: commercial provider attribution");
+            var syncedFrame = new IslandFrame { Surface = Surface.Lyrics, LyricsKind = LyricsKind.Synced,
+                Lines = new List<string> { "hello world" }, LyricIndex = 0, LyricsCredit = credit };
+            Check(IslandRenderer.ContainsLyricsCredit(syncedFrame), "Spicy API: synced lyric frame exposes source credit to renderer");
+            Check(!IslandRenderer.ContainsLyricsCredit(new IslandFrame { LyricsKind = LyricsKind.Synced }),
+                  "Spicy API: no empty synced-source credit is rendered");
+            var plainFrame = new IslandFrame { Surface = Surface.Lyrics, LyricsKind = LyricsKind.Plain,
+                LyricsCredit = credit };
+            Check(!IslandRenderer.ContainsLyricsCredit(plainFrame),
+                  "Spicy API: synced-source footer is not drawn for plain lyrics");
+        }
 
         // ---- update install-path classification ----------------------------
         string defaultInstallDir = UpdateService.DefaultInstallDirForTest();

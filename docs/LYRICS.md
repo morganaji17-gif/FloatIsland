@@ -220,19 +220,21 @@ app fetches only a matching sheet and does not bundle the database.
 
 ---
 
-## 7. What we deliberately did not copy
+## 7. Spicy Lyrics Analytical Spring Upgrade (Current)
 
-- **The DOM.** Spicy spans per word in the browser. We measure, position and
-  clip Skia text runs. Cheaper, and it keeps the island's frame budget.
-- **Per-word springs.** Spicy keeps three springs per word (scale, offset,
-  glow). We collapse them into one `sin(pi*p)` peak per word, which is what the
-  springs look like at rest anyway - and it costs no per-word state to keep
-  across the hundreds of words in a song.
-- **The clock low-pass (for now).** It is phase 1 — our clock is already
-  event-stamped, so the low-pass is *hardening*, not a fix.
-- **The full depth of field.** `6.7` px of blur reads as bokeh on a
-  phone-sized Spotify pane; it reads as "out of focus" on a 176 px island.
-  We cap at roughly a third of it.
+- **Analytical Spring Physics (`Overlay/SpicySpring.cs`).** Ported Fraktality's MIT-licensed
+  closed-form damped harmonic oscillator (`SpicySpring`) used by Spicy Lyrics (`Spring.ts`),
+  eliminating explicit-Euler frame-rate dependence across 60/120/240 Hz displays.
+- **Per-Word Spring Triplets.** Each word on the active line now runs its own analytical
+  springs for **Scale** (`0.88 Hz / 0.64`), **Y-Offset** (`1.45 Hz / 0.52`), and **Glow**
+  (`1.18 Hz / 0.56`) driven by Spicy Lyrics' target envelopes (`SpicyCurves`), with automatic
+  emphasis boost on held notes (≥ 650 ms).
+- **Full-Pass Soft Gradient Sweep.** The soft leading-edge gradient glides from `-band` to
+  `w + band` across each word so letters start dim, illuminate smoothly across the gradient
+  feather, and finish at 100% brightness (no dimmed tail).
+- **Soft Viewport Fade & Dynamic Backdrop.** The lyrics viewport uses a vertical `DstIn` alpha
+  fade mask at top and bottom edges, paired with a softly blurred ambient album-art glass
+  backdrop and analytical spring scrolling (`1.65 Hz / 0.88`).
 
 ---
 

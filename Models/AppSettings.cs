@@ -74,5 +74,5 @@ public enum HorizontalAlign { Left = 0, Center = 1, Right = 2 }
 
 /// <summary>Where lyrics come from. Values are persisted as numbers, so new sources are appended
 /// rather than inserted - renumbering would turn a saved "Off" into something else.
-/// <c>Ttml</c> is 4 and shown third in the menu (see <c>IslandRenderer.LyricsSourceOrder</c>).</summary>
-public enum LyricsSource { Auto = 0, Lrclib = 1, Local = 2, None = 3, Ttml = 4 }
+/// <c>Ttml</c> is 4 and <c>Spicy</c> is 5, preserving stored values for existing settings.</summary>
+public enum LyricsSource { Auto = 0, Lrclib = 1, Local = 2, None = 3, Ttml = 4, Spicy = 5 }

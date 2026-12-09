@@ -91,9 +91,13 @@ public sealed class LyricsService : IDisposable
             case LyricsSource.Ttml:
                 yield return new AmllTtmlProvider();
                 yield break;
-            default: // Auto — the user's own files, then exact word timing, then LRCLIB
+            case LyricsSource.Spicy:
+                yield return new SpicyLyricsProvider();
+                yield break;
+            default: // Auto - local files, Spicy Lyrics API, AMLL, then LRCLIB
                 if (!string.IsNullOrWhiteSpace(s.LyricsFolder))
                     yield return new LocalLrcProvider(s.LyricsFolder);
+                yield return new SpicyLyricsProvider();
                 yield return new AmllTtmlProvider();
                 yield return new LrclibProvider();
                 yield break;
@@ -312,15 +316,22 @@ public sealed class LrclibProvider : ILyricsProvider
     internal static TimeSpan WritableEnd(TimeSpan start, TimeSpan next, string text,
                                          TimeSpan? knownEnd = null, TimeSpan? lastWordStart = null)
     {
-        var end = knownEnd is { } known && known > start
-            ? known
-            : lastWordStart is { } lw && lw > start
-                ? lw + TimeSpan.FromMilliseconds(520)      // a word timestamp is a start, not an end
-                : start + TimeSpan.FromMilliseconds(420 + text.Count(c => !char.IsWhiteSpace(c)) * 110);
+        if (knownEnd is { } stated && stated > start)
+        {
+            var end = stated;
+            if (next > start + TimeSpan.FromMilliseconds(120) && end > next - TimeSpan.FromMilliseconds(120))
+                end = next - TimeSpan.FromMilliseconds(120);
+            return end > start ? end : stated;
+        }
+
+        var estimatedEnd = lastWordStart is { } last && last > start
+            ? last + TimeSpan.FromMilliseconds(520)
+            : start + TimeSpan.FromMilliseconds(420 + text.Count(c => !char.IsWhiteSpace(c)) * 110);
         var ceiling = next - TimeSpan.FromMilliseconds(120);
-        if (next > start && end > ceiling) end = ceiling;
-        if (end < start + TimeSpan.FromMilliseconds(400)) end = start + TimeSpan.FromMilliseconds(400);
-        return end;
+        if (next > start && estimatedEnd > ceiling) estimatedEnd = ceiling;
+        if (estimatedEnd < start + TimeSpan.FromMilliseconds(400))
+            estimatedEnd = start + TimeSpan.FromMilliseconds(400);
+        return estimatedEnd;
     }
 
     /// <summary>Word placement across a line's window. Inline timestamps win; without them the
@@ -333,14 +344,23 @@ public sealed class LrclibProvider : ILyricsProvider
         double span = (end - start).TotalMilliseconds;
         if (span <= 1) return spans;
 
-        var words = line.Words is { Count: > 0 } ? line.Words : EstimateWords(line.Text, start, end);
+        var words = line.Words is { Count: > 0 } sourceWords
+            ? sourceWords : EstimateWords(line.Text, start, end);
         for (int i = 0; i < words.Count; i++)
         {
-            var to = words[i].End is { } own && own > words[i].Time ? own
-                   : i + 1 < words.Count ? words[i + 1].Time
-                   : end;
-            float from01 = (float)Math.Clamp((words[i].Time - start).TotalMilliseconds / span, 0, 1);
-            float to01 = (float)Math.Clamp((to - start).TotalMilliseconds / span, from01, 1);
+            var wordStart = words[i].Time;
+            // Some community sheets have stale or overlapping word endpoints. Keep their stated
+            // start times, but clip each word to its own start and the next word/line boundary.
+            var wordEnd = words[i].End is { } own && own > wordStart ? own
+                        : i + 1 < words.Count ? words[i + 1].Time
+                        : end;
+            if (i + 1 < words.Count && wordEnd > words[i + 1].Time)
+                wordEnd = words[i + 1].Time;
+            if (wordEnd > end) wordEnd = end;
+            if (wordEnd < wordStart) wordEnd = wordStart;
+
+            float from01 = (float)Math.Clamp((wordStart - start).TotalMilliseconds / span, 0, 1);
+            float to01 = (float)Math.Clamp((wordEnd - start).TotalMilliseconds / span, from01, 1);
             spans.Add(new LyricWordSpan(words[i].Text, from01, to01));
         }
         return spans;

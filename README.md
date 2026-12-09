@@ -31,9 +31,9 @@ continuous shape.
   lower corners, flush against the display. No title bar, no frame, no taskbar entry,
   and it never steals focus.
 - **Spotify only** - Chrome, VLC, YouTube and everything else are ignored.
-- **Synced lyrics** - AMLL TTML (real word timings when the community catalog has a match),
-  LRCLIB (free, no API key) and/or local `.ttml` / `.lrc` files, with a word-by-word karaoke
-  sweep and breathing dots through a long break.
+- **Synced lyrics** - Spicy Lyrics API, AMLL TTML (real word timings when the community catalog has a match),
+  LRCLIB and/or local `.ttml` / `.lrc` files, with a word-by-word karaoke sweep and breathing dots
+  through a long break. Spicy Lyrics API uses the official API and requires a supported key; no secret key is shipped in the app.
 - **Album tint** - the body follows the dominant colour of the cover art, with a soft
   coloured halo, a tinted progress bar and a matching menu accent.
 - **Real audio-reactive input** - Windows **process loopback capture** isolates Spotify's

@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.15
+
+- **Spicy Lyrics API integration:** Auto checks the official API before AMLL and LRCLIB, after local files. The explicit Spicy API source uses the same endpoint. Exact-match search is required before fetching a track; syllables are combined into words while source word and line times are preserved. Provider and community contributor attribution is shown on the lyrics page. No API secret is embedded in the app; requests without a suitable key fall through to existing providers.
+- **Smoother word karaoke timing:** preserve stated short line endings and word intervals, clip only invalid overlaps, and ease forward SMTC clock corrections without stepping backward on stale samples.
+
 ## 2.2.14
 
 - **Fixed updater install detection.** The updater now recognizes a registered install when its registry path matches, or the default per-user installer directory when `Uninstall.exe` is present. Portable copies in other folders remain classified as portable.
