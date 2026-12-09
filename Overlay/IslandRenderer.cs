@@ -112,6 +112,7 @@ internal sealed class IslandLayout
 internal sealed class IslandRenderer : IDisposable
 {
     private readonly SKTypeface _bold, _semi, _med;
+    private readonly TextFallback _text = new();
 
     private static readonly SKColor GradTop = new(0x13, 0x15, 0x1B);
     private static readonly SKColor GradBottom = new(0x07, 0x08, 0x0B);
@@ -141,14 +142,14 @@ internal sealed class IslandRenderer : IDisposable
     public float CollapsedWidthPx(string line, float s)
     {
         var p = P(_semi, 13 * s, White);
-        return Math.Clamp(p.MeasureText(line ?? "") + 82 * s, 136 * s, MaxCollapsedDip * s);
+        return Math.Clamp(_text.MeasureText(p, line ?? "") + 82 * s, 136 * s, MaxCollapsedDip * s);
     }
 
     /// <summary>Fixed collapsed width when the mascot is shown (cover + gap + cat + padding).</summary>
     public float Measure(SKTypefaceKind kind, string text, float sizePx)
     {
         var p = P(kind == SKTypefaceKind.Bold ? _bold : kind == SKTypefaceKind.Medium ? _med : _semi, sizePx, White);
-        return p.MeasureText(text ?? "");
+        return _text.MeasureText(p, text ?? "");
     }
 
     internal enum SKTypefaceKind { Semi, Medium, Bold }
@@ -281,9 +282,9 @@ internal sealed class IslandRenderer : IDisposable
         {
             c.Save(); c.ClipRect(new SKRect(tx, ctop, tx + Math.Max(0, tw), ctop + 66 * s));
             if (f.MarqueeOffset < -0.5f)
-                title.MeasureText(f.Title);   // warm
-            c.DrawText(f.Title, tx + f.MarqueeOffset, ctop + 22 * s, title);
-            c.DrawText(Clip(f.Artist, artist, Math.Max(0, tw)), tx, ctop + 41 * s, artist);
+                _text.MeasureText(title, f.Title);   // warm
+            _text.DrawText(c, f.Title, tx + f.MarqueeOffset, ctop + 22 * s, title);
+            _text.DrawText(c, Clip(f.Artist, artist, Math.Max(0, tw)), tx, ctop + 41 * s, artist);
             if (!lyricsPage && f.HasLyrics && !string.IsNullOrEmpty(f.LyricLine))
             {
                 string preview = Clip(f.LyricLine, P(_semi, 11.5f * s, White), Math.Max(0, tw));
@@ -435,7 +436,7 @@ internal sealed class IslandRenderer : IDisposable
                     };
                     int steps = Math.Abs(d) - 1;
                     if (steps > 0) far.ImageFilter = SKImageFilter.CreateBlur(0.65f * steps * s, 0.65f * steps * s);
-                    c.DrawText(row, rx, y, far);
+                    _text.DrawText(c, row, rx, y, far);
                 }
 
                 if (d == 0 && reveal > 0.5f)
@@ -838,7 +839,7 @@ internal sealed class IslandRenderer : IDisposable
         _ => "Auto",
     };
 
-    private static void DrawWrappedText(SKCanvas c, string text, float x, float y, float width, float height, float lineHeight, SKPaint paint)
+    private void DrawWrappedText(SKCanvas c, string text, float x, float y, float width, float height, float lineHeight, SKPaint paint)
     {
         var lines = new List<string>();
         foreach (var paragraph in text.Replace("\r", "").Split('\n'))
@@ -848,7 +849,7 @@ internal sealed class IslandRenderer : IDisposable
             foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 string candidate = current.Length == 0 ? word : current + " " + word;
-                if (current.Length > 0 && paint.MeasureText(candidate) > width)
+                if (current.Length > 0 && _text.MeasureText(paint, candidate) > width)
                 {
                     lines.Add(current);
                     current = word;
@@ -862,9 +863,9 @@ internal sealed class IslandRenderer : IDisposable
         for (int i = 0; i < Math.Min(lines.Count, visible); i++)
         {
             string line = lines[i];
-            if (i == visible - 1 && lines.Count > visible) line = Clip(line, paint, Math.Max(0, width - paint.MeasureText("…"))) + "…";
+            if (i == visible - 1 && lines.Count > visible) line = Clip(line, paint, Math.Max(0, width - _text.MeasureText(paint, "…"))) + "…";
             else line = Clip(line, paint, width);
-            c.DrawText(line, x, y + i * lineHeight, paint);
+            _text.DrawText(c, line, x, y + i * lineHeight, paint);
         }
     }
 
@@ -921,16 +922,16 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         if (string.IsNullOrEmpty(text)) return;
         var probe = P(tf, size, White);
         string t = Clip(text, probe, maxW);
-        float w = probe.MeasureText(t);
+        float w = _text.MeasureText(probe, t);
 
-        var dim = P(tf, size, Faint); c.DrawText(t, x, baseY, dim);
+        var dim = P(tf, size, Faint); _text.DrawText(c, t, x, baseY, dim);
 
         float reveal = Math.Clamp(karaoke, 0f, 1f) * w;
         if (reveal <= 0.5f) return;
         c.Save();
         c.ClipRect(new SKRect(x, baseY - size * 1.4f, x + reveal + 3f, baseY + size * 0.5f));
         var bright = P(tf, size, White);
-        c.DrawText(t, x, baseY, bright);
+        _text.DrawText(c, t, x, baseY, bright);
         c.Restore();
     }
 
@@ -963,11 +964,11 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float sigma = (4f + 8f * g) * 0.5f * s;
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
-            c.DrawText(text, x, baseY, bloom);
+            _text.DrawText(c, text, x, baseY, bloom);
         }
 
         var probe = P(tf, size, White);
@@ -978,7 +979,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         for (int i = 0; i < words.Count; i++)
         {
             var wd = words[i];
-            float ww = probe.MeasureText(wd.Text);
+            float ww = _text.MeasureText(probe, wd.Text);
             if (cx > x + 0.5f && cx + ww > limit) { clipped = true; break; }   // word-boundary truncation
             if (cx + ww > limit) { ww = Math.Max(0, limit - cx); }             // a single word too long
             // True when this span is part of a split multi-syllable word (no whitespace boundary
@@ -1071,7 +1072,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
                 Color = (tinted ? accent : White).WithAlpha(glowA),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
-            c.DrawText(word.Text, x, y, bloom);
+            _text.DrawText(c, word.Text, x, y, bloom);
         }
 
         if (p <= 0f)
@@ -1081,7 +1082,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
                 IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, unsungA)
             };
-            c.DrawText(word.Text, x, y, dim);
+            _text.DrawText(c, word.Text, x, y, dim);
         }
         else if (p >= 1f)
         {
@@ -1090,7 +1091,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
                 IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, sungA)
             };
-            c.DrawText(word.Text, x, y, full);
+            _text.DrawText(c, word.Text, x, y, full);
         }
         else
         {
@@ -1106,7 +1107,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
                 new SKPoint(tail, 0f), new SKPoint(head, 0f),
                 new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
                 new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-            c.DrawText(word.Text, x, y, sweep);
+            _text.DrawText(c, word.Text, x, y, sweep);
         }
 
         if (applyScale) c.Restore();
@@ -1149,7 +1150,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         if (string.IsNullOrEmpty(text)) return;
 
         var probe = P(tf, size, White);
-        float w = probe.MeasureText(text);
+        float w = _text.MeasureText(probe, text);
 
         float g = Math.Clamp(glow, 0f, 1f);
         if (g > 0.01f)
@@ -1157,11 +1158,11 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             float sigma = (4f + 8f * g) * 0.5f * s;
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha((byte)(255 * 0.5f * g)),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
-            c.DrawText(text, x, baseY, bloom);
+            _text.DrawText(c, text, x, baseY, bloom);
         }
 
         float p = Math.Clamp(karaoke, 0f, 1f);
@@ -1169,42 +1170,44 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             using var dim = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, unsungA)
             };
-            c.DrawText(text, x, baseY, dim);
+            _text.DrawText(c, text, x, baseY, dim);
             return;
         }
         if (p >= 0.999f)
         {
             using var full = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, sungA)
             };
-            c.DrawText(text, x, baseY, full);
+            _text.DrawText(c, text, x, baseY, full);
             return;
         }
 
         float band = Math.Clamp(w * 0.14f, size * 0.6f, size * 2.6f);
         float head = x + p * (w + band);
         float tail = head - band;
-        using var sung = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
+        using var sung = new SKPaint { IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size };
         sung.Shader = SKShader.CreateLinearGradient(
             new SKPoint(tail, 0f), new SKPoint(head, 0f),
             new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
             new[] { 0f, 1f }, SKShaderTileMode.Clamp);
-        c.DrawText(text, x, baseY, sung);
+        _text.DrawText(c, text, x, baseY, sung);
     }
 
-    private static string Clip(string text, SKPaint paint, float maxW)
+    private string Clip(string text, SKPaint paint, float maxW)
     {
-        if (string.IsNullOrEmpty(text) || maxW <= 0 || paint.MeasureText(text) <= maxW) return text;
+        if (string.IsNullOrEmpty(text) || maxW <= 0 || _text.MeasureText(paint, text) <= maxW) return text;
         int lo = 0, hi = text.Length;
         while (lo < hi)
         {
             int mid = (lo + hi + 1) / 2;
-            if (paint.MeasureText(text[..mid] + "\u2026") <= maxW) lo = mid; else hi = mid - 1;
+            // Avoid splitting a UTF-16 surrogate pair
+            if (mid > 0 && mid < text.Length && char.IsHighSurrogate(text[mid - 1])) mid--;
+            if (_text.MeasureText(paint, text[..mid] + "\u2026") <= maxW) lo = mid; else hi = mid - 1;
         }
         return text[..lo] + "\u2026";
     }
@@ -1919,6 +1922,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         foreach (var p in _glowCache.Values) p.Dispose();
         foreach (var p in _coverSheenCache.Values) p.Dispose();
         _bodyFill?.Dispose(); _bodySheen?.Dispose(); _bodyEdge?.Dispose(); _bodyTopEdge?.Dispose();
+        _text.Dispose();
         _bold.Dispose(); _semi.Dispose(); _med.Dispose();
     }
 }

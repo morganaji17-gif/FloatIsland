@@ -367,6 +367,22 @@ internal static class SelfTest
         Eq(lpRes.Lines[0].Words?.Count, 3, "lyricsplus: preserves individual syllable timings");
         Eq(lpRes.Lines[0].Words![1].End, TimeSpan.FromMilliseconds(1800), "lyricsplus: preserves exact syllable end");
 
+        // Multi-language CJK/non-Latin word estimation & font fallback
+        var jpEst = LrclibProvider.EstimateWords("夜に駆ける", TimeSpan.Zero, TimeSpan.FromSeconds(2));
+        Check(jpEst.Count >= 2, "multilang: space-free Japanese line splits into smooth karaoke chunks");
+        Eq(string.Concat(jpEst.Select(w => w.Text)), "夜に駆ける", "multilang: Japanese chunks reconstruct exact text");
+        using (var fb = new TextFallback())
+        {
+            var fontPath = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts", "PlusJakartaSans-Bold.ttf");
+            using var primary = File.Exists(fontPath) ? SkiaSharp.SKTypeface.FromFile(fontPath) : SkiaSharp.SKTypeface.Default;
+            Check(TextFallback.PrimaryCoversAll(primary, "Hello Indonesia 123"), "multilang: Latin hits fast path");
+            Check(!TextFallback.PrimaryCoversAll(primary, "夜に駆ける"), "multilang: Japanese triggers font fallback");
+            var mixedRuns = fb.SplitRuns(primary, "Hello 夜に駆ける 사랑해 Привет");
+            Check(mixedRuns.Count >= 3, "multilang: mixed Latin/JP/KR/Cyrillic splits into script runs");
+            using var p = new SkiaSharp.SKPaint { Typeface = primary, TextSize = 16, IsAntialias = true };
+            Check(fb.MeasureText(p, "夜に駆ける 사랑해 告白气球 مرحبا") > 50f, "multilang: fallback measurement produces non-zero width");
+        }
+
         Eq(Math.Round(IslandRenderer.LineGlowAt(0f), 5), 0f, "karaoke glow: begins at zero");
         Eq(Math.Round(IslandRenderer.LineGlowAt(0.5f), 5), 1f, "karaoke glow: peaks at line midpoint");
         Eq(Math.Round(IslandRenderer.LineGlowAt(1f), 5), 0f, "karaoke glow: fades at line end");

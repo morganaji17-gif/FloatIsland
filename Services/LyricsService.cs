@@ -377,6 +377,26 @@ public sealed class LrclibProvider : ILyricsProvider
         var parts = text.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length == 0) return words;
         double span = Math.Max(1, (end - start).TotalMilliseconds);
+
+        // Space-free scripts (Japanese, Chinese, Thai, etc.): a single space-less line would
+        // otherwise collapse into one monolithic block. Split into smooth 2-character runs so
+        // plain-LRC non-Latin lines still sweep smoothly across the line.
+        if (parts.Length == 1 && parts[0].Length >= 4 && ContainsSpaceFreeScript(parts[0]))
+        {
+            string s = parts[0];
+            var chunks = new List<string>();
+            for (int i = 0; i < s.Length; i += 2)
+                chunks.Add(s.Substring(i, Math.Min(2, s.Length - i)));
+            double totalChars = s.Length;
+            double accChars = 0;
+            foreach (var ch in chunks)
+            {
+                words.Add(new LrcWord(ch, start + TimeSpan.FromMilliseconds(accChars / totalChars * span)));
+                accChars += ch.Length;
+            }
+            return words;
+        }
+
         double total = parts.Sum(p => p.Length + 1.6);
         double acc = 0;
         for (int i = 0; i < parts.Length; i++)
@@ -386,6 +406,18 @@ public sealed class LrclibProvider : ILyricsProvider
             acc += parts[i].Length + 1.6;
         }
         return words;
+    }
+
+    private static bool ContainsSpaceFreeScript(string text)
+    {
+        foreach (char c in text)
+        {
+            if ((c >= '\u3040' && c <= '\u30FF') || // Hiragana & Katakana
+                (c >= '\u4E00' && c <= '\u9FFF') || // CJK Unified Ideographs
+                (c >= '\u0E00' && c <= '\u0E7F'))   // Thai
+                return true;
+        }
+        return false;
     }
 }
 
