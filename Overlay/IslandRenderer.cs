@@ -166,8 +166,12 @@ internal sealed class IslandRenderer : IDisposable
         float cx = w / 2f;
         float xl = cx - m.BodyW / 2f, xr = cx + m.BodyW / 2f;
 
+        // Unified surface tint: when the user chooses a fixed Accent theme (Green/Blue/Pink/Amber/Mono),
+        // let the glass body harmonize with that accent too; in Album mode it follows the cover art.
+        SKColor bodyTint = f.AccentOverride ?? f.Tint;
+        float bodyTintAmt = f.AccentOverride != null ? Math.Max(f.TintAmount, 0.45f) : f.TintAmount;
         using var path = BuildPath(xl, xr, m.Flare, m.Radius, m.BodyH, 0);
-        Body(c, path, m.BodyW, m.BodyH, s, xl, 0, f.Tint, f.TintAmount);
+        Body(c, path, m.BodyW, m.BodyH, s, xl, 0, bodyTint, bodyTintAmt);
 
         if (f.Surface is Surface.Music or Surface.Lyrics)
             DrawAmbientBackdrop(c, path, m.BodyW, m.BodyH, s, xl, f);
@@ -1205,41 +1209,35 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         return text[..lo] + "\u2026";
     }
 
-    /// <summary>Subtle frosted album-art ambiance blended deeply into expanded glass surfaces
-    /// (inspired by Spicy Lyrics DynamicBG & Apple Music), strictly dimmed so white text stays crisp.</summary>
+    /// <summary>Subtle frosted album-art ambiance blended gently into expanded glass surfaces
+    /// without darkening the base body, so Collapsed, Music, and Lyrics stay 100% color-matched.</summary>
     private static void DrawAmbientBackdrop(SKCanvas c, SKPath path, float w, float h, float s, float x0, IslandFrame f)
     {
         if (f.Cover == null || f.TintAmount <= 0.02f) return;
         c.Save();
         c.ClipPath(path, SKClipOperation.Intersect, true);
-        float alpha = Math.Clamp(0.20f * f.TintAmount, 0f, 0.24f);
+        float alpha = Math.Clamp(0.11f * f.TintAmount, 0f, 0.14f);
         using (var bg = new SKPaint
         {
             IsAntialias = true,
             Color = new SKColor(255, 255, 255, (byte)(255 * alpha)),
-            ImageFilter = SKImageFilter.CreateBlur(26 * s, 26 * s)
+            ImageFilter = SKImageFilter.CreateBlur(28 * s, 28 * s)
         })
         {
-            // Enlarge & offset the cover art so rich color washes diagonally across the island
-            var dest = new SKRect(x0 - w * 0.18f, -h * 0.65f, x0 + w * 1.12f, h * 1.45f);
+            var dest = new SKRect(x0 - w * 0.15f, -h * 0.55f, x0 + w * 1.15f, h * 1.35f);
             c.DrawImage(f.Cover, dest, bg);
         }
-        // Soft dark scrim guarantees high contrast over bright album artwork
-        using (var scrim = new SKPaint
-        {
-            IsAntialias = true,
-            Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0, h),
-                new[] { new SKColor(6, 7, 10, 120), new SKColor(4, 5, 7, 175) },
-                new[] { 0f, 1f }, SKShaderTileMode.Clamp)
-        })
-            c.DrawRect(new SKRect(x0, 0, x0 + w, h), scrim);
         c.Restore();
     }
 
     private void DrawWash(SKCanvas c, SKPath path, float w, float h, float s, float x0, IslandFrame f)
     {
-        if (f.WashAlpha <= 0.01f) return;
-        byte a = (byte)(Math.Clamp(f.WashAlpha, 0, 1) * 255);
+        if (f.WashAlpha <= 0.01f || f.TintAmount <= 0.02f) return;
+        // Translucent gentle glaze (never opaque) so the Lyrics surface keeps the exact same
+        // base color family as Collapsed and Music instead of switching to a different background.
+        byte aLeft = (byte)(Math.Clamp(f.WashAlpha * f.TintAmount, 0, 1) * 34);
+        byte aRight = (byte)(Math.Clamp(f.WashAlpha * f.TintAmount, 0, 1) * 14);
+        var accent = AccentOf(f);
         c.Save();
         c.ClipPath(path, SKClipOperation.Intersect, true);
         using (var p = new SKPaint
@@ -1248,9 +1246,9 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             Shader = SKShader.CreateLinearGradient(new SKPoint(x0, 0), new SKPoint(x0 + w, 0),
                 new[]
                 {
-                    new SKColor(f.WashLeft.Red, f.WashLeft.Green, f.WashLeft.Blue, a),
-                    new SKColor(f.WashMid.Red, f.WashMid.Green, f.WashMid.Blue, a),
-                    new SKColor(f.WashRight.Red, f.WashRight.Green, f.WashRight.Blue, a),
+                    accent.WithAlpha(aLeft),
+                    accent.WithAlpha((byte)((aLeft + aRight) / 2)),
+                    accent.WithAlpha(aRight),
                 },
                 new[] { 0f, 0.5f, 1f }, SKShaderTileMode.Clamp)
         })
@@ -1262,13 +1260,13 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
     {
         Shadow(c, path, s);
 
-        // The body gradient follows the album colour: mix both stops toward the cover tint,
-        // walking the mix down until white text keeps a 4.5 contrast ratio (else a bright
-        // cover would wash the text out).
-        float a = Math.Clamp(amt, 0f, 1f);
+        // Unified dark tinted obsidian glass shared identically by Collapsed, Music, Lyrics,
+        // Menu, Settings, and Volume. Walk the mix down until white text keeps a 4.5 contrast ratio.
+        float a = Math.Clamp(amt, 0f, 1f) * 0.52f;
         var cTop = Mix(GradTop, tint, a);
-        while (a > 0.05f && Contrast(SKColors.White, cTop) < 4.5) { a -= 0.05f; cTop = Mix(GradTop, tint, a); }
-        var cBottom = Mix(GradBottom, tint, a * 0.75f);
+        while (a > 0.04f && Contrast(SKColors.White, cTop) < 4.8) { a -= 0.04f; cTop = Mix(GradTop, tint, a); }
+        var cMid = Mix(GradTop, tint, a * 0.72f);
+        var cBottom = Mix(GradBottom, tint, a * 0.55f);
 
         // a low, album-coloured halo makes the surface feel lit from behind
         if (a > 0.04f)
@@ -1300,7 +1298,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             {
                 IsAntialias = true,
                 Shader = SKShader.CreateLinearGradient(new SKPoint(0, top), new SKPoint(0, top + h),
-                    new[] { cTop, Mix(cTop, cBottom, 0.55f), cBottom }, new[] { 0f, 0.55f, 1f }, SKShaderTileMode.Clamp)
+                    new[] { cTop, cMid, cBottom }, new[] { 0f, 0.55f, 1f }, SKShaderTileMode.Clamp)
             };
             _bodySheen = new SKPaint
             {
