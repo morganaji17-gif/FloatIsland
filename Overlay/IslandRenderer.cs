@@ -175,7 +175,6 @@ internal sealed class IslandRenderer : IDisposable
 
         if (f.Surface is Surface.Music or Surface.Lyrics)
             DrawAmbientBackdrop(c, path, m.BodyW, m.BodyH, s, xl, f);
-        if (f.Surface == Surface.Lyrics) DrawWash(c, path, m.BodyW, m.BodyH, s, xl, f);
 
         c.Save();
         c.ClipPath(path, SKClipOperation.Intersect, true);
@@ -431,7 +430,7 @@ internal sealed class IslandRenderer : IDisposable
 
                     using var far = new SKPaint
                     {
-                        IsAntialias = true, Typeface = _bold, TextSize = 16.5f * s,
+                        IsAntialias = true, SubpixelText = true, Typeface = _bold, TextSize = 16.5f * s,
                         Color = new SKColor(255, 255, 255, a)
                     };
                     int steps = Math.Abs(d) - 1;
@@ -892,7 +891,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 {
     var key = (tf.GetHashCode(), (int)Math.Round(size * 4), color.GetHashCode());
     if (_paintCache.TryGetValue(key, out var cached)) return cached;
-    var p = new SKPaint { Typeface = tf, TextSize = size, IsAntialias = true, Color = color };
+    var p = new SKPaint { Typeface = tf, TextSize = size, IsAntialias = true, SubpixelText = true, Color = color };
     _paintCache[key] = p;
     return p;
 }
@@ -1068,7 +1067,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             byte glowA = (byte)Math.Clamp(255 * 0.42f * wordGlow, 0f, 255f);
             using var bloom = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = (tinted ? accent : White).WithAlpha(glowA),
                 ImageFilter = SKImageFilter.CreateBlur(sigma, sigma)
             };
@@ -1079,7 +1078,7 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             using var dim = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, unsungA)
             };
             c.DrawText(word.Text, x, y, dim);
@@ -1088,20 +1087,21 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         {
             using var full = new SKPaint
             {
-                IsAntialias = true, Typeface = tf, TextSize = size,
+                IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size,
                 Color = new SKColor(255, 255, 255, sungA)
             };
             c.DrawText(word.Text, x, y, full);
         }
         else
         {
-            // Spicy Lyrics full-pass soft gradient sweep: the transition band glides from
-            // (-band .. 0) at p=0 to (w .. w + band) at p=1 so every letter starts dim,
-            // lights up silkily across the gradient edge, and finishes at 100% sungA.
-            float band = Math.Clamp(w * 0.42f, size * 0.45f, size * 1.5f);
-            float head = x + p * (w + band);
+            // Spicy Lyrics full-pass soft gradient sweep with subtle S-curve smoothing so
+            // every syllable glides in and out like liquid light at fractional sub-pixel precision.
+            float smooth = p * p * (3f - 2f * p);
+            float sweepP = p * 0.78f + smooth * 0.22f;
+            float band = Math.Clamp(w * 0.45f, size * 0.48f, size * 1.6f);
+            float head = x + sweepP * (w + band);
             float tail = head - band;
-            using var sweep = new SKPaint { IsAntialias = true, Typeface = tf, TextSize = size };
+            using var sweep = new SKPaint { IsAntialias = true, SubpixelText = true, Typeface = tf, TextSize = size };
             sweep.Shader = SKShader.CreateLinearGradient(
                 new SKPoint(tail, 0f), new SKPoint(head, 0f),
                 new[] { new SKColor(255, 255, 255, sungA), new SKColor(255, 255, 255, unsungA) },
@@ -1209,22 +1209,24 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
         return text[..lo] + "\u2026";
     }
 
-    /// <summary>Subtle frosted album-art ambiance blended gently into expanded glass surfaces
-    /// without darkening the base body, so Collapsed, Music, and Lyrics stay 100% color-matched.</summary>
+    /// <summary>Subtle frosted album-art ambiance blended uniformly across the ENTIRE path
+    /// (including left and right top flare wings) so there is zero color seam at the edges.</summary>
     private static void DrawAmbientBackdrop(SKCanvas c, SKPath path, float w, float h, float s, float x0, IslandFrame f)
     {
         if (f.Cover == null || f.TintAmount <= 0.02f) return;
+        var bounds = path.Bounds;
         c.Save();
         c.ClipPath(path, SKClipOperation.Intersect, true);
-        float alpha = Math.Clamp(0.11f * f.TintAmount, 0f, 0.14f);
+        float alpha = Math.Clamp(0.09f * f.TintAmount, 0f, 0.12f);
         using (var bg = new SKPaint
         {
             IsAntialias = true,
             Color = new SKColor(255, 255, 255, (byte)(255 * alpha)),
-            ImageFilter = SKImageFilter.CreateBlur(28 * s, 28 * s)
+            ImageFilter = SKImageFilter.CreateBlur(32 * s, 32 * s)
         })
         {
-            var dest = new SKRect(x0 - w * 0.15f, -h * 0.55f, x0 + w * 1.15f, h * 1.35f);
+            var dest = new SKRect(bounds.Left - bounds.Width * 0.12f, -h * 0.55f,
+                                  bounds.Right + bounds.Width * 0.12f, h * 1.35f);
             c.DrawImage(f.Cover, dest, bg);
         }
         c.Restore();
@@ -1326,8 +1328,11 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
 
         c.DrawPath(path, _bodyFill);
 
+        // Cover the full path.Bounds (including the left & right top flare ears!) so the
+        // glass sheen never stops at [x0, x0 + w] and creates a vertical seam on the sides.
+        var bounds = path.Bounds;
         c.Save(); c.ClipPath(path, SKClipOperation.Intersect, true);
-        c.DrawRect(new SKRect(x0, top, x0 + w, top + h * 0.34f), _bodySheen);
+        c.DrawRect(new SKRect(bounds.Left, top, bounds.Right, top + h * 0.34f), _bodySheen);
         c.Restore();
 
         c.DrawPath(path, _bodyTopEdge);
