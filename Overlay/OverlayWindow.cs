@@ -18,6 +18,9 @@ internal sealed class OverlayWindow : IDisposable
     public IntPtr Bits { get; private set; }
     public double Scale { get; private set; } = 1.0;
 
+    /// <summary>DIP the island hangs below the top of the monitor. 0 = flush with the top edge.</summary>
+    public int VerticalOffsetDip { get; set; }
+
     /// <summary>Called on every timer tick. Return true when a new frame was drawn
     /// (false skips the composited blit).</summary>
     public Func<bool>? OnFrame;
@@ -366,7 +369,7 @@ internal sealed class OverlayWindow : IDisposable
         int wl = mi.rcWork.Left, wr = mi.rcWork.Right;
         int ww = wr - wl;
         int x = wl + (ww - Width) / 2;
-        int top = mi.rcMonitor.Top;
+        int top = mi.rcMonitor.Top + (int)Math.Round(VerticalOffsetDip * Scale);
 
         SetWindowPos(Handle, IntPtr.Zero, x, top, Width, Height, 0x0040 /*SWP_SHOWWINDOW*/);
         Log.Info($"[skia] place win={Width}x{Height} monitor={mi.rcMonitor.Right - mi.rcMonitor.Left}@({mi.rcMonitor.Left},{mi.rcMonitor.Top}) work={ww}@({wl}) x={x} centre={x + Width / 2} scale={Scale:F2}");
@@ -619,6 +622,21 @@ internal sealed class OverlayWindow : IDisposable
         public BITMAPINFOHEADER bmiHeader;
         [MarshalAs(UnmanagedType.ByValArray, SizeConst = 256 * 4)] public byte[] bmiColors;
     }
+
+    /// <summary>Windows' "Show animations" accessibility setting (SPI_GETCLIENTAREAANIMATION).
+    /// Defaults to true when the query fails so the island never loses its animation for no
+    /// reason; a user who disabled system animations gets the snap path.</summary>
+    public static bool SystemAnimationsEnabled()
+    {
+        try
+        {
+            return !SystemParametersInfo(0x1042, 0, out int enabled, 0) || enabled != 0;
+        }
+        catch { return true; }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool SystemParametersInfo(uint action, uint param, out int value, uint winIni);
 
     [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);

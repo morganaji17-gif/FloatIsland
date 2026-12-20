@@ -53,26 +53,51 @@ public interface ILyricsProvider
 /// </summary>
 public sealed class LyricsService : IDisposable
 {
+    private readonly LyricsCache _cache = new();
+
     public async Task<LyricsResult> GetAsync(LyricsQuery query, AppSettings settings, CancellationToken ct)
     {
+        string cacheKey = LyricsCache.KeyOf(query, settings.LyricsSource);
+        if (_cache.TryGet(cacheKey, Environment.TickCount64, out var cached) && cached != null)
+        {
+            Log.Debug($"Lyrics: '{query.Title}' cache hit → {cached.Kind}");
+            return cached;
+        }
+
+        bool transportFailed = false;
         try
         {
             foreach (var provider in BuildChain(settings))
             {
                 ct.ThrowIfCancellationRequested();
-                var result = await provider.GetAsync(query, ct);
-                if (result is { Kind: LyricsKind.Synced or LyricsKind.Plain or LyricsKind.Instrumental })
+                try
                 {
-                    Log.Info($"Lyrics: '{query.Title}' via {provider.Name} → {result.Kind}");
-                    return result;
+                    var result = await provider.GetAsync(query, ct);
+                    if (result is { Kind: LyricsKind.Synced or LyricsKind.Plain or LyricsKind.Instrumental })
+                    {
+                        Log.Info($"Lyrics: '{query.Title}' via {provider.Name} → {result.Kind}");
+                        _cache.Set(cacheKey, result, Environment.TickCount64);
+                        return result;
+                    }
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    transportFailed = true;
+                    Log.Warn($"Lyrics: {provider.Name}: {ex.Message}");
                 }
             }
         }
-        catch (OperationCanceledException) { throw; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
+            transportFailed = true;
             Log.Warn($"Lyrics: {ex.Message}");
         }
+
+        // Only a clean "no provider had it" is cached; a transport failure must be retried.
+        if (!transportFailed)
+            _cache.Set(cacheKey, LyricsResult.NotFound, Environment.TickCount64);
         return LyricsResult.NotFound;
     }
 
@@ -106,7 +131,7 @@ public sealed class LyricsService : IDisposable
         }
     }
 
-    public void Dispose() { }
+    public void Dispose() => _cache.Clear();
 }
 
 /// <summary>Free, no-API-key community lyrics database (https://lrclib.net).</summary>
@@ -429,6 +454,34 @@ public sealed class LocalLrcProvider : ILyricsProvider
     public LocalLrcProvider(string? folder) => _folder = folder ?? string.Empty;
     public string Name => "Local";
 
+    // Directory listings cached for a minute per folder: each lookup scans three patterns
+    // (.ttml, .lrc, .txt), and a large hand-curated folder re-scanned on every skip adds up.
+    // A minute is short enough that a newly dropped .lrc still appears without a restart.
+    private const long ListingTtlMs = 60_000;
+    private static readonly object ListingGate = new();
+    private static readonly Dictionary<string, (long AtMs, string[] Files)> Listings =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    internal static string[] ListFiles(string folder, string pattern)
+    {
+        string key = folder + "|" + pattern;
+        long now = Environment.TickCount64;
+        lock (ListingGate)
+        {
+            if (Listings.TryGetValue(key, out var cached) && now - cached.AtMs < ListingTtlMs)
+                return cached.Files;
+        }
+        string[] files;
+        try { files = Directory.GetFiles(folder, pattern, SearchOption.TopDirectoryOnly); }
+        catch { files = Array.Empty<string>(); }
+        lock (ListingGate)
+        {
+            if (Listings.Count > 32) Listings.Clear();
+            Listings[key] = (now, files);
+        }
+        return files;
+    }
+
     public Task<LyricsResult?> GetAsync(LyricsQuery q, CancellationToken ct)
     {
         return Task.Run<LyricsResult?>(() =>
@@ -457,7 +510,7 @@ public sealed class LocalLrcProvider : ILyricsProvider
             // Plain .txt fallback
             try
             {
-                foreach (var file in Directory.GetFiles(_folder, "*.txt", SearchOption.TopDirectoryOnly))
+                foreach (var file in ListFiles(_folder, "*.txt"))
                 {
                     var name = Sanitize(Path.GetFileNameWithoutExtension(file));
                     if (!name.Contains(title, StringComparison.OrdinalIgnoreCase)) continue;
@@ -475,9 +528,7 @@ public sealed class LocalLrcProvider : ILyricsProvider
     /// that also carries the artist wins.</summary>
     private string? Pick(string pattern, string title, string artist, CancellationToken ct)
     {
-        string[] files;
-        try { files = Directory.GetFiles(_folder, pattern, SearchOption.TopDirectoryOnly); }
-        catch { return null; }
+        string[] files = ListFiles(_folder, pattern);
 
         string? best = null; int bestScore = 0;
         foreach (var file in files)

@@ -1,5 +1,6 @@
 using System.IO;
 using System.Net.Http;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
@@ -65,7 +66,7 @@ public sealed class AmllTtmlProvider : ILyricsProvider
         }
         if (hit == null) return null;
 
-        var xml = await GetAsync(SheetUrl + hit.File, ct);
+        var xml = await GetSheetAsync(hit.File, ct);
         if (xml == null) return null;
 
         var lines = TtmlParser.Parse(xml);
@@ -169,6 +170,81 @@ public sealed class AmllTtmlProvider : ILyricsProvider
             catch (Exception ex) { Log.Warn($"AMLL TTML: Spotify index read {ex.Message}"); return null; }
         }
         finally { SpotifyGate.Release(); }
+    }
+
+    private const int MaxSheetCacheFiles = 500;
+    private static readonly long SheetPruneIntervalMs = (long)TimeSpan.FromMinutes(5).TotalMilliseconds;
+    private static long _lastSheetPruneMs;
+
+    /// <summary>Cache file for one raw sheet. The name is a hash of the repository path, so a
+    /// malformed or hostile <c>hit.File</c> can never escape the cache directory.</summary>
+    internal static string SheetCachePath(string file)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(file));
+        var name = Convert.ToHexString(hash).ToLowerInvariant()[..32];
+        return Path.Combine(CacheDirectory(), "ttml", name + ".ttml");
+    }
+
+    /// <summary>Fetches one raw sheet, reusing the on-disk copy when present. Sheets are
+    /// immutable in the repository (a correction changes the index entry), so a cached copy
+    /// is served forever; the folder is pruned to the newest <see cref="MaxSheetCacheFiles"/>.</summary>
+    private static async Task<string?> GetSheetAsync(string file, CancellationToken ct)
+    {
+        var path = SheetCachePath(file);
+        try
+        {
+            if (File.Exists(path))
+            {
+                var cached = await File.ReadAllTextAsync(path, ct);
+                if (!string.IsNullOrWhiteSpace(cached)) return cached;
+            }
+        }
+        catch (Exception ex) { Log.Debug($"AMLL TTML: sheet cache read {ex.Message}"); }
+
+        var xml = await GetAsync(SheetUrl + file, ct);
+        if (xml == null) return null;
+        TryWriteSheet(path, xml);
+        return xml;
+    }
+
+    private static void TryWriteSheet(string path, string xml)
+    {
+        lock (CacheWriteGate)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                var temp = path + $".{Guid.NewGuid():N}.tmp";
+                try
+                {
+                    File.WriteAllText(temp, xml, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                    File.Move(temp, path, overwrite: true);
+                }
+                finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
+            }
+            catch (Exception ex) { Log.Debug($"AMLL TTML: sheet cache write {ex.Message}"); }
+        }
+        MaybePruneSheets();
+    }
+
+    private static void MaybePruneSheets()
+    {
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Read(ref _lastSheetPruneMs) < SheetPruneIntervalMs) return;
+        Interlocked.Exchange(ref _lastSheetPruneMs, now);
+        try
+        {
+            var dir = new DirectoryInfo(Path.Combine(CacheDirectory(), "ttml"));
+            if (!dir.Exists) return;
+            var files = dir.GetFiles("*.ttml");
+            int excess = files.Length - MaxSheetCacheFiles;
+            if (excess <= 0) return;
+            foreach (var f in files.OrderBy(f => f.LastWriteTimeUtc).Take(excess))
+            {
+                try { f.Delete(); } catch { }
+            }
+        }
+        catch (Exception ex) { Log.Debug($"AMLL TTML: sheet cache prune {ex.Message}"); }
     }
 
     private static bool TryWriteIndex(string path, string json, bool spotifyIndex = false)

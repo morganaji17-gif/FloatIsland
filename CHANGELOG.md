@@ -1,5 +1,38 @@
 # Changelog
 
+## 2.2.21
+
+- **Instant track skips while lyrics are loading.** The refresh gate no longer waits on a lyric provider: metadata publishes first, then the lyric fetch runs fire-and-forget with a per-track cancellation token, so skipping during a slow or offline lookup updates the island immediately and the stale response can never land on the new track.
+- **Updater verifies the installer before running it.** `FloatIsland.Setup.exe` is downloaded as before, then its SHA-256 is checked against the release's `SHA256SUMS.txt`; a mismatch or missing checksum deletes the download and refuses to launch it.
+- **Lyrics cache + AMLL sheet cache.** Completed lookups are cached in memory for 24 hours (clean misses for 10 minutes; transport failures are not cached), AMLL TTML sheets are stored under `%APPDATA%\FloatIsland\cache\ttml` with a pruned 500-file cap, and local lyric folder listings are cached for 60 seconds.
+- **Per-track lyric timing nudges.** `lyricsOffsets` stores a per-track nudge keyed by the track's stable key; the effective offset is the global `lyricsOffsetMs` plus the track's entry (±5 s). The **Lyrics sync** row edits the active track's nudge (middle click clears it back to the global value); with no track it edits the global offset.
+- **`verticalOffset` and `visualizerEnabled` wired, dead settings removed.** `verticalOffset` (0-200 DIP) offsets the island below the top edge and `visualizerEnabled: false` skips loopback capture and hides the EQ bars. Removed the inert `launchOnStartup`, `startMinimized`, `showWhenMusicStarts`, `collapseWhenIdle` and `horizontalAlign` keys from settings.
+- **Respects Windows' "Show animations" setting.** Animations now require both `enableAnimations` and the system `SPI_GETCLIENTAREAANIMATION` flag, polled every two seconds; with system animations off the island snaps instead of springing.
+- **Pure timing helpers + tests.** Offset resolution, clock drift bleed, playhead projection and settings-slider mapping moved into `IslandTiming`; `--selftest` now covers them, the lyrics/listing caches, checksum parsing and the extended settings normalization.
+
+## 2.2.20
+
+- **Multi-language font fallback.** Lyrics and UI text in Japanese, Korean, Chinese, Arabic, Thai, Cyrillic, Greek, Devanagari and emoji render through system fallback typefaces per script run while preserving karaoke gradients and glows.
+- **Space-free karaoke spans.** CJK and Thai lines without spaces are split into smooth timed karaoke chunks instead of one block of text.
+
+## 2.2.19
+
+- **Flare-wing seams fixed; sub-pixel text.** Glass tint and sheen now cover the full body path including the flare wings so no vertical seam appears at the edges, and text renders with sub-pixel positioning.
+- **300 ms continuous clock smoothing.** SMTC timeline drift eases over a 300 ms low-pass instead of jumping, keeping the karaoke sweep continuous across periodic resyncs.
+
+## 2.2.18
+
+- **Unified glass colours.** Collapsed, Music, Lyrics, Menu, Settings and Volume share one obsidian glass base and accent-tinted wash, so switching surfaces no longer shifts the background colour family.
+
+## 2.2.17
+
+- **LyricsPlus provider.** Syllable-synced Apple Music / Musixmatch lyrics from the public LyricsPlus API with exact word/syllable timing and preserved inter-word spacing; added to the Auto chain after Spicy Lyrics and to the Spicy source order.
+- **120 fps Stopwatch clock.** Frame timing and the playback clock use a high-resolution Stopwatch with 8 ms timer ticks (1 ms timer resolution while visible), and SMTC drift is corrected bidirectionally - seeks ≥500 ms lock immediately, jitter under 60 ms is ignored, and moderate forward/backward drift eases smoothly.
+
+## 2.2.16
+
+- **Glassmorphism overhaul + Spicy Lyrics analytical spring karaoke engine.** Expanded surfaces gain frosted album-art ambiance, glass rim highlights, glowing hairline progress and soft accent glows; word karaoke moves to analytical underdamped springs for per-word scale, lift and glow, with mid-line line glow, richer word gradients and Spicy word-timing rules (short source intervals are preserved and invalid overlaps clipped rather than stretched).
+
 ## 2.2.15
 
 - **Spicy Lyrics API integration:** Auto checks the official API before AMLL and LRCLIB, after local files. The explicit Spicy API source uses the same endpoint. Exact-match search is required before fetching a track; syllables are combined into words while source word and line times are preserved. Provider and community contributor attribution is shown on the lyrics page. No API secret is embedded in the app; requests without a suitable key fall through to existing providers.

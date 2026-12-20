@@ -67,6 +67,8 @@ public sealed class SettingsManager
         }
     }
 
+    internal const int MaxTrackOffsets = 200;
+
     internal static void NormalizeForTest(AppSettings settings) => Normalize(settings);
 
     private static void Normalize(AppSettings settings)
@@ -75,9 +77,31 @@ public sealed class SettingsManager
         settings.Opacity = Math.Clamp(double.IsFinite(settings.Opacity) ? settings.Opacity : 1.0, 0.4, 1.0);
         settings.LyricsOffsetMs = Math.Clamp(settings.LyricsOffsetMs, -5000, 5000);
         settings.MonitorIndex = Math.Max(-1, settings.MonitorIndex);
+        settings.VerticalOffset = Math.Clamp(settings.VerticalOffset, 0, 200);
         if (!Enum.IsDefined(settings.Accent)) settings.Accent = AccentMode.Album;
         if (!Enum.IsDefined(settings.LyricsSource)) settings.LyricsSource = LyricsSource.Auto;
-        if (!Enum.IsDefined(settings.HorizontalAlign)) settings.HorizontalAlign = HorizontalAlign.Center;
         settings.LyricsFolder = settings.LyricsFolder?.Trim() ?? string.Empty;
+        NormalizeTrackOffsets(settings);
+    }
+
+    /// <summary>Keeps the per-track nudge table bounded and sane: drops blank keys and zero
+    /// entries (a zero is the same as no nudge), clamps each value to the same ±5 s window as the
+    /// global offset, and caps the table so a long listening history cannot grow settings.json
+    /// without limit.</summary>
+    private static void NormalizeTrackOffsets(AppSettings settings)
+    {
+        settings.LyricsOffsets ??= new Dictionary<string, int>();
+        if (settings.LyricsOffsets.Count == 0) return;
+
+        var clean = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var (key, value) in settings.LyricsOffsets)
+        {
+            if (string.IsNullOrWhiteSpace(key)) continue;
+            int ms = Math.Clamp(value, -5000, 5000);
+            if (ms == 0) continue;
+            if (clean.Count >= MaxTrackOffsets) break;
+            clean[key] = ms;
+        }
+        settings.LyricsOffsets = clean;
     }
 }

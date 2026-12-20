@@ -4,31 +4,23 @@ namespace FloatIsland.Models;
 
 public sealed class AppSettings
 {
-    [JsonPropertyName("launchOnStartup")]
-    public bool LaunchOnStartup { get; set; }
-
-    [JsonPropertyName("startMinimized")]
-    public bool StartMinimized { get; set; }
-
-    [JsonPropertyName("showWhenMusicStarts")]
-    public bool ShowWhenMusicStarts { get; set; } = true;
+    /// <summary>Hide the island while a fullscreen app (game, fullscreen video) is in the foreground.</summary>
+    [JsonPropertyName("hideWhenFullscreen")]
+    public bool HideWhenFullscreen { get; set; } = true;
 
     [JsonPropertyName("hideWhenMusicStops")]
     public bool HideWhenMusicStops { get; set; } = true;
 
-    [JsonPropertyName("collapseWhenIdle")]
-    public bool CollapseWhenIdle { get; set; } = true;
-
+    /// <summary>Spring animation for geometry, lyric rows and the show/hide fade. Still yields to
+    /// Windows' own "Show animations" setting - see <c>SkiaMode</c>.</summary>
     [JsonPropertyName("enableAnimations")]
     public bool EnableAnimations { get; set; } = true;
 
-    /// <summary>Pixels from the top of the display. 0 → flush against the top edge.</summary>
+    /// <summary>Pixels the island hangs below the top of the display. 0 → flush against the edge.</summary>
     [JsonPropertyName("verticalOffset")]
     public int VerticalOffset { get; set; }
 
-    [JsonPropertyName("horizontalAlign")]
-    public HorizontalAlign HorizontalAlign { get; set; } = HorizontalAlign.Center;
-
+    /// <summary>Drive the equaliser bars from process-loopback capture. Off also skips the capture.</summary>
     [JsonPropertyName("visualizerEnabled")]
     public bool VisualizerEnabled { get; set; } = true;
 
@@ -43,13 +35,15 @@ public sealed class AppSettings
     [JsonPropertyName("lyricsOffsetMs")]
     public int LyricsOffsetMs { get; set; }
 
+    /// <summary>Per-track timing nudges, in ms, keyed by the track's stable key
+    /// (thumbnail cache key or <c>SourceAppId|Title|Artist</c>). The effective offset for a
+    /// track is <see cref="LyricsOffsetMs"/> plus its entry here; zero entries are not stored.</summary>
+    [JsonPropertyName("lyricsOffsets")]
+    public Dictionary<string, int> LyricsOffsets { get; set; } = new();
+
     /// <summary>Global media hotkeys: Ctrl+Alt+Space (play/pause), Ctrl+Alt+Left/Right (prev/next).</summary>
     [JsonPropertyName("mediaHotkeys")]
     public bool MediaHotkeys { get; set; } = true;
-
-    /// <summary>Hide the island while a fullscreen app (game, fullscreen video) is in the foreground.</summary>
-    [JsonPropertyName("hideWhenFullscreen")]
-    public bool HideWhenFullscreen { get; set; } = true;
 
     /// <summary>Overall size multiplier for the island (0.8 - 1.4). 1.0 = the designed size.</summary>
     [JsonPropertyName("uiScale")]
@@ -69,8 +63,6 @@ public sealed class AppSettings
 }
 
 public enum AccentMode { Album = 0, Green = 1, Blue = 2, Pink = 3, Amber = 4, Mono = 5 }
-
-public enum HorizontalAlign { Left = 0, Center = 1, Right = 2 }
 
 /// <summary>Where lyrics come from. Values are persisted as numbers, so new sources are appended
 /// rather than inserted - renumbering would turn a saved "Off" into something else.

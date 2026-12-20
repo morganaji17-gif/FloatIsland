@@ -276,7 +276,6 @@ internal static class SelfTest
             MonitorIndex = -4,
             Accent = (AccentMode)999,
             LyricsSource = (LyricsSource)999,
-            HorizontalAlign = (HorizontalAlign)999,
         };
         SettingsManager.NormalizeForTest(settings);
         Eq(settings.UiScale, 1.0, "settings: non-finite scale defaults");
@@ -285,7 +284,39 @@ internal static class SelfTest
         Eq(settings.MonitorIndex, -1, "settings: monitor lower bound");
         Eq(settings.Accent, AccentMode.Album, "settings: invalid accent defaults");
         Eq(settings.LyricsSource, LyricsSource.Auto, "settings: invalid lyrics source defaults");
-        Eq(settings.HorizontalAlign, HorizontalAlign.Center, "settings: invalid alignment defaults");
+
+        // ---- extended settings: vertical offset + per-track lyric nudges -----
+        var ext = new AppSettings
+        {
+            VerticalOffset = 999,
+            LyricsOffsets = new Dictionary<string, int>
+            {
+                ["a"] = 0,
+                [" "] = 250,
+                ["big"] = 9999,
+                ["neg"] = -9999,
+            },
+        };
+        SettingsManager.NormalizeForTest(ext);
+        Eq(ext.VerticalOffset, 200, "settings: vertical offset clamps to 200 DIP");
+        Eq(ext.LyricsOffsets.Count, 2, "settings: zero and blank track offsets dropped");
+        Eq(ext.LyricsOffsets["big"], 5000, "settings: track offset clamps high");
+        Eq(ext.LyricsOffsets["neg"], -5000, "settings: track offset clamps low");
+
+        var negVert = new AppSettings { VerticalOffset = -10 };
+        SettingsManager.NormalizeForTest(negVert);
+        Eq(negVert.VerticalOffset, 0, "settings: vertical offset floors at 0");
+
+        var many = new AppSettings();
+        for (int i = 0; i < 260; i++) many.LyricsOffsets[$"k{i}"] = 100;
+        SettingsManager.NormalizeForTest(many);
+        Eq(many.LyricsOffsets.Count, SettingsManager.MaxTrackOffsets,
+           "settings: per-track offset table capped");
+
+        var nullOffsets = new AppSettings { LyricsOffsets = null! };
+        SettingsManager.NormalizeForTest(nullOffsets);
+        Check(nullOffsets.LyricsOffsets != null && nullOffsets.LyricsOffsets.Count == 0,
+              "settings: null per-track table becomes empty");
 
         // ---- karaoke spans: normalized line positions map to the active word cleanly ----
         var karaokeWords = LrclibProvider.WordSpans(
@@ -497,6 +528,144 @@ internal static class SelfTest
         Eq(UpdateService.InstalledDirForTest(registeredInstallDir, installLocation: registeredInstallDir,
                hasUninstaller: false), Path.GetFullPath(registeredInstallDir).TrimEnd(Path.DirectorySeparatorChar),
            "update: matching registry install is recognized outside default folder");
+
+        // ---- IslandTiming: offsets, drift bleed, projection, sliders ---------
+        Eq(IslandTiming.ResolveOffsetMs(250, null), 250, "timing: global offset alone");
+        Eq(IslandTiming.ResolveOffsetMs(350, 150), 500, "timing: per-track nudge adds to global");
+        Eq(IslandTiming.ResolveOffsetMs(-400, -300), -700, "timing: negative nudges add");
+        Eq(IslandTiming.ResolveOffsetMs(4800, 900), 5000, "timing: effective offset clamps high");
+        Eq(IslandTiming.ResolveOffsetMs(-4800, -900), -5000, "timing: effective offset clamps low");
+        Eq(IslandTiming.ResolveOffsetMs(250, 0), 250, "timing: zero track nudge is inert");
+
+        Eq(IslandTiming.DriftBleedStep(100, 0), 0d, "timing: zero dt bleeds nothing");
+        Eq(Math.Round(IslandTiming.DriftBleedStep(100, 0.30), 3), 63.212,
+           "timing: drift bleeds by 1-e^-1 over 300ms");
+        Check(IslandTiming.DriftBleedStep(-100, 0.016) < 0, "timing: negative drift bleeds negative");
+        Check(IslandTiming.DriftBleedStep(100, 0.016) > 0 && IslandTiming.DriftBleedStep(100, 0.016) < 100,
+              "timing: partial bleed is bounded by the pending drift");
+        Check(IslandTiming.DriftBleedStep(100, 100) is > 99 and <= 100,
+              "timing: long frame leaves only the tail");
+
+        Eq(IslandTiming.Project(TimeSpan.FromSeconds(10), 5, true, 7), TimeSpan.FromSeconds(12),
+           "timing: playing clock projects from its anchor");
+        Eq(IslandTiming.Project(TimeSpan.FromSeconds(10), 5, false, 7), TimeSpan.FromSeconds(10),
+           "timing: paused clock stays on its anchor");
+        Eq(IslandTiming.Project(TimeSpan.FromSeconds(10), 0, true, 7), TimeSpan.FromSeconds(10),
+           "timing: unanchored clock does not project");
+        Eq(IslandTiming.Project(TimeSpan.FromSeconds(10), 9, true, 7), TimeSpan.FromSeconds(10),
+           "timing: stale anchor never projects backward");
+
+        Eq(IslandTiming.SliderFraction(10, 10, 100, 5), 0f, "slider: left knob maps to 0");
+        Eq(IslandTiming.SliderFraction(105, 10, 100, 5), 1f, "slider: right knob maps to 1");
+        Eq(IslandTiming.SliderFraction(60, 10, 100, 5), 0.5f, "slider: midpoint maps to 0.5");
+        Eq(IslandTiming.SliderFraction(-100, 10, 100, 5), 0f, "slider: drag past left clamps");
+        Eq(IslandTiming.SliderFraction(999, 10, 100, 5), 1f, "slider: drag past right clamps");
+        Eq(IslandTiming.SliderFraction(50, 10, 8, 5), 0f, "slider: degenerate track yields 0");
+        Eq(IslandTiming.SliderValue(0, 0.8, 1.4, 0.05), 0.8, "slider: scale min");
+        Eq(IslandTiming.SliderValue(1, 0.8, 1.4, 0.05), 1.4, "slider: scale max");
+        Eq(Math.Round(IslandTiming.SliderValue(0.5, 0.8, 1.4, 0.05), 2), 1.10, "slider: scale midpoint snaps to step");
+        Eq(Math.Round(IslandTiming.SliderValue(0.5, 0.4, 1.0, 0.05), 2), 0.70, "slider: opacity midpoint snaps to step");
+        Eq(Math.Round(IslandTiming.SliderValue(0.33, 0.4, 1.0, 0.05), 2), 0.60, "slider: opacity quantises to 0.05");
+
+        // ---- lyrics cache --------------------------------------------------
+        var baseQ = new LyricsQuery("Hello World", "Artist", "Album", TimeSpan.FromSeconds(180.2), "sp1");
+        var sameQ = new LyricsQuery("  hello world ", "ARTIST", " album ", TimeSpan.FromSeconds(179.8), "SP1");
+        Eq(LyricsCache.KeyOf(baseQ, LyricsSource.Auto), LyricsCache.KeyOf(sameQ, LyricsSource.Auto),
+           "cache: key normalizes case, whitespace and rounded duration");
+        Check(LyricsCache.KeyOf(baseQ, LyricsSource.Auto) != LyricsCache.KeyOf(baseQ, LyricsSource.Lrclib),
+              "cache: key includes the source");
+        Check(LyricsCache.KeyOf(baseQ, LyricsSource.Auto) !=
+              LyricsCache.KeyOf(baseQ with { SourceId = "sp2" }, LyricsSource.Auto),
+              "cache: key includes the source id");
+        Check(LyricsCache.KeyOf(baseQ, LyricsSource.Auto) !=
+              LyricsCache.KeyOf(baseQ with { Duration = TimeSpan.FromSeconds(200) }, LyricsSource.Auto),
+              "cache: key includes duration");
+
+        var cache = new LyricsCache();
+        var synced = new LyricsResult(LyricsKind.Synced, new[] { new LrcLine(TimeSpan.Zero, "hi") }, null);
+        long t0 = 1_000_000;
+        cache.Set("hit", synced, t0);
+        Check(cache.TryGet("hit", t0 + 1000, out var gotHit) && ReferenceEquals(gotHit, synced),
+              "cache: hit returns the stored result inside its TTL");
+        Check(cache.TryGet("hit", t0 + LyricsCache.HitTtlMs - 1, out _),
+              "cache: hit still valid just before 24h");
+        Check(!cache.TryGet("hit", t0 + LyricsCache.HitTtlMs + 1, out _),
+              "cache: hit expires after 24h");
+        Check(cache.Count == 0, "cache: expired entry removed on lookup");
+
+        cache.Set("miss", LyricsResult.NotFound, t0);
+        Check(cache.TryGet("miss", t0 + LyricsCache.MissTtlMs - 1, out var gotMiss) &&
+              gotMiss == LyricsResult.NotFound, "cache: miss cached for retry window");
+        Check(!cache.TryGet("miss", t0 + LyricsCache.MissTtlMs + 1, out _),
+              "cache: miss expires after 10 minutes");
+
+        var lru = new LyricsCache();
+        for (int i = 0; i < LyricsCache.Capacity; i++) lru.Set($"k{i}", synced, t0 + i);
+        Check(lru.TryGet("k0", t0 + 500, out _), "cache: oldest entry reachable before overflow");
+        lru.Set("overflow", synced, t0 + 600);
+        Eq(lru.Count, LyricsCache.Capacity, "cache: capacity stays fixed on overflow");
+        Check(lru.TryGet("k0", t0 + 601, out _), "cache: recently touched entry survives overflow");
+        Check(!lru.TryGet("k1", t0 + 601, out _), "cache: least recently used entry evicted");
+        Check(lru.TryGet("overflow", t0 + 601, out _), "cache: new entry stored on overflow");
+        lru.Clear();
+        Eq(lru.Count, 0, "cache: clear empties the table");
+
+        // ---- updater checksum verification ---------------------------------
+        const string abcSha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        string sums = $"{abcSha.ToUpperInvariant()}  FloatIsland.Setup.exe\r\n" +
+                      "0000000000000000000000000000000000000000000000000000000000000000  FloatIsland-win-x64.zip\r\n";
+        Eq(UpdateService.ParseSumsFor(sums, "FloatIsland.Setup.exe"), abcSha,
+           "update: SHA256SUMS line matches asset and lowercases digest");
+        Eq(UpdateService.ParseSumsFor(sums, "floatisland.setup.exe"), abcSha,
+           "update: SHA256SUMS filename match is case-insensitive");
+        Eq(UpdateService.ParseSumsFor(sums, "FloatIsland-win-x64.zip"), new string('0', 64),
+           "update: picks the requested asset among several lines");
+        Eq(UpdateService.ParseSumsFor(sums, "other.exe"), null,
+           "update: missing asset yields null (refused)");
+        Eq(UpdateService.ParseSumsFor($"{abcSha} *FloatIsland.Setup.exe\n", "FloatIsland.Setup.exe"), abcSha,
+           "update: binary-mode * marker accepted");
+        Eq(UpdateService.ParseSumsFor("nothex  FloatIsland.Setup.exe\n", "FloatIsland.Setup.exe"), null,
+           "update: malformed digest rejected");
+        Eq(UpdateService.ParseSumsFor("abc  FloatIsland.Setup.exe\n", "FloatIsland.Setup.exe"), null,
+           "update: short digest rejected");
+        Eq(UpdateService.ParseSumsFor("", "FloatIsland.Setup.exe"), null, "update: empty sums yields null");
+
+        string hashFile = Path.Combine(Path.GetTempPath(), $"fi-sha-{Guid.NewGuid():N}.bin");
+        try
+        {
+            File.WriteAllText(hashFile, "abc");
+            Eq(UpdateService.Sha256HexAsync(hashFile, CancellationToken.None).GetAwaiter().GetResult(), abcSha,
+               "update: file SHA-256 matches known vector");
+        }
+        finally { try { File.Delete(hashFile); } catch { } }
+
+        // ---- AMLL sheet cache path + local listing cache -------------------
+        string ttmlCacheRoot = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FloatIsland", "cache", "ttml");
+        string cacheRootPrefix = Path.GetFullPath(ttmlCacheRoot).TrimEnd(Path.DirectorySeparatorChar)
+                                 + Path.DirectorySeparatorChar;
+        string p1 = AmllTtmlProvider.SheetCachePath("raw-lyrics/a.ttml");
+        string p2 = AmllTtmlProvider.SheetCachePath("../../../etc/passwd");
+        Check(Path.GetFullPath(p1).StartsWith(cacheRootPrefix, StringComparison.OrdinalIgnoreCase),
+              "amll cache: sheet path stays under the ttml cache directory");
+        Check(Path.GetFullPath(p2).StartsWith(cacheRootPrefix, StringComparison.OrdinalIgnoreCase),
+              "amll cache: traversal-shaped sheet name is hashed into the cache directory");
+        Check(p1.EndsWith(".ttml", StringComparison.Ordinal) && p1 != p2,
+              "amll cache: distinct sheets get distinct hashed names");
+        Eq(AmllTtmlProvider.SheetCachePath("raw-lyrics/a.ttml"), p1, "amll cache: sheet path is deterministic");
+
+        string dirLrc = Path.Combine(Path.GetTempPath(), $"fi-lrc-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(dirLrc);
+            File.WriteAllText(Path.Combine(dirLrc, "Song One.lrc"), "[00:01.00] hi");
+            var first = LocalLrcProvider.ListFiles(dirLrc, "*.lrc");
+            Eq(first.Length, 1, "local lyrics: directory listing finds the lrc file");
+            File.WriteAllText(Path.Combine(dirLrc, "Song Two.lrc"), "[00:02.00] yo");
+            var second = LocalLrcProvider.ListFiles(dirLrc, "*.lrc");
+            Eq(second.Length, 1, "local lyrics: listing cache serves repeats inside the TTL");
+        }
+        finally { try { Directory.Delete(dirLrc, true); } catch { } }
 
         // ---- Spotify session matching -------------------------------------
         Check(TrackInfo.IsSpotifyApp("Spotify.exe"), "spotify: Spotify.exe");

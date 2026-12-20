@@ -304,13 +304,15 @@ The island hides itself whenever Spotify is not playing, so the tray icon is the
 | Music / Lyrics / Settings | opens that surface, even with nothing playing |
 | Launch at startup | toggles the `HKCU\...\Run` entry (the same one the installer writes) |
 | Check for updates | asks GitHub for the latest release; the row becomes *Update to vX* when there is one |
-| Update to vX | downloads `FloatIsland.Setup.exe` and hands over to it - the app closes so the installer can replace it |
+| Update to vX | downloads `FloatIsland.Setup.exe`, verifies its SHA-256 against the release's `SHA256SUMS.txt`, then hands over to it - the app closes so the installer can replace it |
 | About Float Island vX | balloon with the running version |
 | Quit | exits |
 
 A few seconds after launch the app checks for a new release by itself. If one exists it says so
 in a tray balloon; nothing is downloaded until you ask. An offline or rate-limited check is not
-an error - you just get no balloon.
+an error - you just get no balloon. Downloads are checked against the release's
+`SHA256SUMS.txt` before anything starts: a checksum mismatch or a missing entry deletes the
+file and refuses to run it.
 
 ## Interaction
 
@@ -340,18 +342,26 @@ an error - you just get no balloon.
 ## Lyrics
 
 Providers live behind `ILyricsProvider` (`Services/LyricsService.cs`); **Auto** tries local
-files, the exact-word AMLL TTML database, then LRCLIB. The Settings lyrics-source picker also
-has an explicit **TTML** option if you want to test or prefer that catalog.
+files, the Spicy Lyrics API, LyricsPlus (Apple Music / Musixmatch syllable sync), the
+exact-word AMLL TTML database, then LRCLIB. The Settings lyrics-source picker also has an
+explicit **Spicy** option and **TTML** option if you want to test or prefer that catalog.
 
+- **`SpicyLyricsProvider`** / **`LyricsPlusProvider`** - public community endpoints with
+  exact-tier Spotify matching; syllable and word timings and source attribution are preserved.
 - **`LrclibProvider`** - `https://lrclib.net` search, duration/artist-aware best match,
   `instrumental` flag honouring, LRC parsing (multi-timestamp lines, cs/ms/tenths).
 - **`AmllTtmlProvider`** - matches a Spotify ID first when available, otherwise searches the
   community AMLL TTML database by song title + artist; caches the catalogs for a week, then
-  fetches the matching word-timed sheet. TTML word starts, ends and line ends are exact source
-  timestamps; translations, romanisation and backing vocals are excluded from the lead sweep.
+  fetches the matching word-timed sheet (raw sheets are cached under
+  `%APPDATA%\FloatIsland\cache\ttml`, pruned to the newest 500 files). TTML word starts,
+  ends and line ends are exact source timestamps; translations, romanisation and backing
+  vocals are excluded from the lead sweep.
 - **`LocalLrcProvider`** - scans a folder for `.ttml`, `.lrc` (synced) and `.txt` (plain) files,
-  matching `Artist`/`Title` in the filename. A matching TTML wins over LRC because it has exact
-  word timing.
+  matching `Artist`/`Title` in the filename; the folder listing is cached for 60 s. A matching
+  TTML wins over LRC because it has exact word timing.
+
+Completed lookups are cached in memory for 24 hours and clean misses for 10 minutes; a
+provider transport failure is not cached and is retried on the next request.
 
 Fallbacks are explicit and never fake: *Loading lyrics...*, *Instrumental track*,
 *No lyrics found for this track*, *Lyrics (not synchronized)*.
@@ -382,8 +392,9 @@ renderer has been reverse-engineered in the open. The pieces that carry the look
   17.5 px.
 
 All of it runs off the same clock as the rest of the app and is bypassed when
-`EnableAnimations` is off. The full mapping - every constant, what was adopted, what was
-adapted and why - is in [`docs/LYRICS.md`](docs/LYRICS.md).
+`EnableAnimations` is off or Windows' "Show animations" setting is disabled. The full mapping
+- every constant, what was adopted, what was adapted and why - is in
+[`docs/LYRICS.md`](docs/LYRICS.md).
 
 ### Nudging the timing
 
@@ -394,9 +405,11 @@ from `LastUpdatedTime` and re-anchors about once a second while playing, so the 
 follows the voice rather than jumping in steps.
 
 If a track's lyrics are still a touch out - community LRC timings vary - the menu row
-**Lyrics sync** nudges them globally: click **-** to show lines earlier, **+** later, or
-the middle of the row to reset. The value is saved to `lyricsOffsetMs` and applied to both
-the karaoke sweep and the scrolling page. Steps are 0.1 s, clamped to ±5 s.
+**Lyrics sync** nudges the active track: click **-** to show lines earlier, **+** later, or
+the middle of the row to clear the track's nudge. When no track is published the same row
+edits the global `lyricsOffsetMs`. Per-track nudges live in `lyricsOffsets` (keyed by the
+track's stable key) and are added to the global offset; the effective value drives both the
+karaoke sweep and the scrolling page. Steps are 0.1 s, clamped to ±5 s.
 
 Before that, the sheet itself is checked. LRCLIB is community data and carries rows whose
 declared run time matches the studio cut while their timestamps belong to a different edit -
@@ -453,14 +466,19 @@ FloatIsland/
     OverlayWindow.cs           Win32 layered window, tray, hotkeys, drag/capture
     IslandRenderer.cs          Skia renderer for every surface (incl. settings)
     SkiaMode.cs                island state machine, input, SMTC, lyrics, audio
+    IslandTiming.cs            pure offset/clock/slider maths (covered by --selftest)
   Models/                      TrackInfo, AudioLevels, AppSettings
   Services/
     SMTCManager.cs             Spotify-only SMTC detection & transport (retry/backoff)
     ProcessLoopbackCapture.cs  per-process WASAPI loopback + FFT
     LyricsService.cs           provider abstraction + LRCLIB + local LRC
+    LyricsCache.cs             in-memory 24h hit / 10min miss LRU cache
+    SpicyLyricsProvider.cs     Spicy Lyrics API (official, keyless fallback)
+    LyricsPlusProvider.cs      LyricsPlus syllable-synced karaoke
+    AmllTtmlProvider.cs        AMLL TTML database + cached sheets
     AudioOutput.cs             Core Audio volume + output-device switching
     SettingsManager.cs / StartupManager.cs / Log.cs
-    UpdateService.cs           GitHub Releases check + installer hand-over
+    UpdateService.cs           GitHub Releases check + SHA-256-verified installer hand-over
     SelfTest.cs                --selftest assertions
     IconMaker.cs               --make-icon (draws Assets/app.ico with Skia)
     Diagnostics.cs             --smtc-probe / --art-probe / --lyrics-probe ...
@@ -496,10 +514,13 @@ in `%APPDATA%\FloatIsland\settings.json`.
 | Setting | Default | Notes |
 |---|---|---|
 | `hideWhenMusicStops` | true | menu: *Hide when stopped* |
-| `enableAnimations` | true | |
-| `lyricsSource` | Auto | Auto / Lrclib / Local / None |
+| `enableAnimations` | true | also requires Windows' "Show animations" setting |
+| `verticalOffset` | 0 | hang the island N DIP below the top edge, 0-200 (JSON only) |
+| `visualizerEnabled` | true | drive EQ bars from loopback capture; false skips capture and hides the bars (JSON only) |
+| `lyricsSource` | Auto | Auto / Lrclib / Local / None / TTML / Spicy |
 | `lyricsFolder` | - | folder scanned for local lyrics |
-| `lyricsOffsetMs` | 0 | lyric timing nudge in ms (+ = later) |
+| `lyricsOffsetMs` | 0 | global lyric timing nudge in ms (+ = later) |
+| `lyricsOffsets` | `{}` | per-track nudges in ms keyed by track key; effective = `lyricsOffsetMs` + entry (±5 s, max 200 entries) |
 | `mediaHotkeys` | true | Ctrl+Alt+Space / Left / Right |
 | `hideWhenFullscreen` | true | menu: *Hide when fullscreen* |
 | `uiScale` | 1.0 | overall size, 0.80-1.40 (type scales with it) |
@@ -508,7 +529,9 @@ in `%APPDATA%\FloatIsland\settings.json`.
 | `monitorIndex` | -1 | -1 follows the pointer, else a 0-based monitor |
 
 `launchOnStartup` is not in the file: the menu's *Launch at startup* row writes HKCU
-`...\Run` directly, so the registry is the single source of truth for it.
+`...\Run` directly, so the registry is the single source of truth for it. The old inert
+`startMinimized`, `showWhenMusicStarts`, `collapseWhenIdle` and `horizontalAlign` keys are
+no longer read or written.
 
 ## Diagnostics
 

@@ -59,6 +59,9 @@ internal static class SkiaMode
     // Incremented whenever the published track identity changes, including session loss.
     // Async artwork/lyrics work must still match this generation before it can publish.
     private static long _trackGeneration;
+    // Cancels the in-flight lyric fetch when the track changes or the source is re-picked,
+    // so a slow provider never holds the refresh and never lands on the wrong track.
+    private static CancellationTokenSource _lyricsCts = new();
 
     private static readonly AudioLevels Levels = new();
     private static ProcessLoopbackCapture? _capture;
@@ -95,6 +98,11 @@ internal static class SkiaMode
     private static bool _fullscreen;
     private static long _lastFsCheck;
     private static long _lastPosSync;
+
+    // animation gate: user toggle AND Windows' "Show animations" setting, polled slowly
+    private static bool _animate = true;
+    private static bool _sysAnimations = true;
+    private static long _lastAnimCheck;
 
     // album wash
     private static SKColor _tint = new(8, 9, 11);
@@ -196,7 +204,7 @@ internal static class SkiaMode
         _window.OnDrag = ApplySlider;
         _window.OnLeftUp = EndSliderDrag;
 
-        _lyricsOffsetMs = Settings.Current.LyricsOffsetMs;
+        _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, null);
         RebuildMenu();
 
         // Apply the persisted look/placement up front, before the first frame.
@@ -204,8 +212,11 @@ internal static class SkiaMode
         _window.WindowAlpha = (byte)Math.Round(255 * Math.Clamp(Settings.Current.Opacity, 0.4, 1.0));
         if (Math.Abs(Settings.Current.UiScale - 1.0) > 0.001)
             _window.Resize(WinW * Settings.Current.UiScale, WindowHeightDip() * Settings.Current.UiScale);
-        if (Settings.Current.MonitorIndex >= 0)
-            _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
+        _window.VerticalOffsetDip = Settings.Current.VerticalOffset;
+        _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
+        _sysAnimations = OverlayWindow.SystemAnimationsEnabled();
+        _animate = Settings.Current.EnableAnimations && _sysAnimations;
+        _lastAnimCheck = Environment.TickCount64;
 
         AudioOutput.Start();
         AudioOutput.VolumeChanged += (v, m) =>
@@ -430,13 +441,22 @@ internal static class SkiaMode
         {
             lock (Gate)
             {
-                double step = _clockDriftMs * (1.0 - Math.Exp(-dt / 0.30));
+                double step = IslandTiming.DriftBleedStep(_clockDriftMs, dt);
                 _pos += TimeSpan.FromMilliseconds(step);
                 if (_pos < TimeSpan.Zero) _pos = TimeSpan.Zero;
                 _clockDriftMs -= step;
                 if (Math.Abs(_clockDriftMs) <= 0.25) _clockDriftMs = 0;
             }
         }
+
+        // Respect Windows' "Show animations" accessibility setting; polled every couple of
+        // seconds (one cheap P/Invoke) so flipping it takes effect without a restart.
+        if (now - _lastAnimCheck > 2000)
+        {
+            _lastAnimCheck = now;
+            _sysAnimations = OverlayWindow.SystemAnimationsEnabled();
+        }
+        _animate = Settings.Current.EnableAnimations && _sysAnimations;
 
         TickIndex();
 
@@ -521,10 +541,11 @@ internal static class SkiaMode
                 : !string.IsNullOrWhiteSpace(_title)
                     ? (string.IsNullOrWhiteSpace(_artist) ? _title : _title + " \u2014 " + _artist)
                     : "Waiting for Spotify\u2026";
-            if (_playing) _capture?.ReadSnapshot(Levels);
-            f.Bars = Levels.Bars;
-            f.AudioActive = _playing && Levels.Active;
-            f.Beat = Levels.Beat;
+            bool visualizer = Settings.Current.VisualizerEnabled;
+            if (visualizer && _playing) _capture?.ReadSnapshot(Levels);
+            f.Bars = visualizer ? Levels.Bars : null;
+            f.AudioActive = visualizer && _playing && Levels.Active;
+            f.Beat = visualizer ? Levels.Beat : 0f;
             f.LyricsOffsetMs = _lyricsOffsetMs;
             f.Volume = _vol; f.VolumeMuted = _volMuted;
         }
@@ -541,7 +562,7 @@ internal static class SkiaMode
         // karaoke reveal (computed first so line glow and word springs use the current frame's playhead)
         f.Karaoke = KaraokeProgress();
         f.WordKaraoke = WordKaraokeProgress();
-        f.Animate = Settings.Current.EnableAnimations;
+        f.Animate = _animate;
 
         // Spicy-style line glow: analytical spring (1.00 Hz / 0.50) riding the active line's
         // midpoint bloom envelope. Armed on the lyrics page and collapsed pill while playing.
@@ -639,9 +660,7 @@ internal static class SkiaMode
             lock (Gate)
             {
                 double nowSec = NowSec();
-                var projected = _pos + (_playing && _posStampSec > 0
-                    ? TimeSpan.FromSeconds(nowSec - _posStampSec)
-                    : TimeSpan.Zero);
+                var projected = IslandTiming.Project(_pos, _posStampSec, _playing, nowSec);
                 double errMs = (t.Position - projected).TotalMilliseconds;
                 if (Math.Abs(errMs) >= 500.0)
                 {
@@ -691,7 +710,7 @@ internal static class SkiaMode
 
     private static void Step(float target, ref float v, ref float vel, float dt)
     {
-        if (!Settings.Current.EnableAnimations) { v = target; vel = 0; return; }
+        if (!_animate) { v = target; vel = 0; return; }
         // stiffness/damping tuned for a soft, non-overshooting settle (~0.35 s)
         vel += ((target - v) * 240f - vel * 25f) * dt;
         v += vel * dt;
@@ -1026,11 +1045,48 @@ internal static class SkiaMode
         // 100 ms steps: after the SMTC clock fix the residue is small, and 0.5 s could not
         // land on a tight alignment.
         int step = rel < 0.42f ? -100 : rel > 0.58f ? 100 : int.MinValue;
-        _lyricsOffsetMs = step == int.MinValue ? 0 : Math.Clamp(_lyricsOffsetMs + step, -5000, 5000);
-        Settings.Current.LyricsOffsetMs = _lyricsOffsetMs; Settings.Save();
-        Log.Info($"[skia] lyrics offset {_lyricsOffsetMs} ms");
+
+        string? key;
+        lock (Gate)
+        {
+            key = _trackKey;
+            if (key != null)
+            {
+                // Per-track nudge: only this track moves; the global offset stays as the baseline.
+                // Middle click clears the track's entry so it falls back to the global offset.
+                var offsets = Settings.Current.LyricsOffsets;
+                if (step == int.MinValue)
+                {
+                    offsets.Remove(key);
+                }
+                else
+                {
+                    offsets.TryGetValue(key, out int cur);
+                    int next = Math.Clamp(cur + step, -IslandTiming.MaxOffsetMs, IslandTiming.MaxOffsetMs);
+                    if (next == 0) offsets.Remove(key);
+                    else offsets[key] = next;
+                }
+            }
+            else
+            {
+                int next = step == int.MinValue
+                    ? 0
+                    : Math.Clamp(Settings.Current.LyricsOffsetMs + step, -IslandTiming.MaxOffsetMs, IslandTiming.MaxOffsetMs);
+                Settings.Current.LyricsOffsetMs = next;
+            }
+
+            _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, TrackOffset(key));
+        }
+
+        Settings.Save();
+        Log.Info($"[skia] lyrics offset {_lyricsOffsetMs} ms (track={key ?? "-"})");
         RebuildMenu(); SetSurface(Surface.Menu);
     }
+
+    /// <summary>The saved per-track nudge for <paramref name="key"/>, or null when the track
+    /// has none (or there is no active track).</summary>
+    private static int? TrackOffset(string? key) =>
+        key != null && Settings.Current.LyricsOffsets.TryGetValue(key, out int ms) ? ms : null;
 
     private static void ClickSettings(float x, float y)
     {
@@ -1100,14 +1156,13 @@ internal static class SkiaMode
     private static void ApplySlider(float x, float y)
     {
         float s = (float)_window.Scale * (float)Settings.Current.UiScale;
-        float r = 5 * s;
+        float knob = 5 * s;
 
         if (_dragScale)
         {
             var a = _hit.SettingsScale;
-            float span = a.Width - 2 * r;
-            float v = span <= 1 ? 0 : Math.Clamp((x - a.Left - r) / span, 0f, 1f);
-            double k = Math.Round((0.8 + v * 0.6) / 0.05) * 0.05;
+            float frac = IslandTiming.SliderFraction(x, a.Left, a.Width, knob);
+            double k = IslandTiming.SliderValue(frac, 0.8, 1.4, 0.05);
             if (Math.Abs(k - Settings.Current.UiScale) < 0.001) return;
             Settings.Current.UiScale = k;
             _window.Resize(WinW * k, WindowHeightDip() * k);
@@ -1116,9 +1171,8 @@ internal static class SkiaMode
         else if (_dragOpacity)
         {
             var a = _hit.SettingsOpacity;
-            float span = a.Width - 2 * r;
-            float v = span <= 1 ? 0 : Math.Clamp((x - a.Left - r) / span, 0f, 1f);
-            double o = Math.Round((0.4 + v * 0.6) / 0.05) * 0.05;
+            float frac = IslandTiming.SliderFraction(x, a.Left, a.Width, knob);
+            double o = IslandTiming.SliderValue(frac, 0.4, 1.0, 0.05);
             if (Math.Abs(o - Settings.Current.Opacity) < 0.001) return;
             Settings.Current.Opacity = o;
             _window.WindowAlpha = (byte)Math.Round(255 * o);
@@ -1228,6 +1282,7 @@ internal static class SkiaMode
             : t.ThumbnailCacheKey;
         bool trackChanged;
         long generation;
+        CancellationToken lyricsToken = default;
         lock (Gate)
         {
             trackChanged = key != null && !string.Equals(_trackKey, key, StringComparison.Ordinal);
@@ -1235,6 +1290,8 @@ internal static class SkiaMode
             {
                 _trackKey = key;
                 generation = ++_trackGeneration;
+                lyricsToken = NextLyricsTokenLocked();
+                _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, TrackOffset(_trackKey));
                 ClearTrackDetailsLocked();
             }
             else generation = _trackGeneration;
@@ -1244,6 +1301,8 @@ internal static class SkiaMode
                 // Treat the missing track as a loss so the next valid metadata read reloads.
                 _trackKey = null;
                 generation = ++_trackGeneration;
+                lyricsToken = NextLyricsTokenLocked();
+                _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, null);
                 trackChanged = true;
                 ClearTrackDetailsLocked();
             }
@@ -1255,7 +1314,7 @@ internal static class SkiaMode
             double nowSec = NowSec();
             if (!trackChanged && wasPlaying && _playing && _posStampSec > 0)
             {
-                var projected = _pos + TimeSpan.FromSeconds(Math.Max(0.0, nowSec - _posStampSec));
+                var projected = IslandTiming.Project(_pos, _posStampSec, _playing && wasPlaying, nowSec);
                 double errMs = (t.Position - projected).TotalMilliseconds;
                 if (Math.Abs(errMs) >= 500.0)
                 {
@@ -1316,7 +1375,21 @@ internal static class SkiaMode
                 ? $"{t.Title} \u2014 {t.Artist} \u00b7 Float Island {UpdateService.CurrentLabel}"
                 : $"Float Island {UpdateService.CurrentLabel} - left click to show");
 
-        if (trackChanged && t.HasTrack) await LoadLyricsAsync(t, generation);
+        // Fire-and-forget: the metadata publish above is already complete, so a slow or
+        // offline provider can no longer hold RefreshGate and stall the next track's skip.
+        // The token dies with this track/refresh, and the generation guard still protects
+        // every field it writes.
+        if (trackChanged && t.HasTrack) _ = LoadLyricsAsync(t, generation, lyricsToken);
+    }
+
+    /// <summary>Cancels the previous lyric fetch and hands out a fresh token. Must be called
+    /// under <see cref="Gate"/> at every generation bump.</summary>
+    private static CancellationToken NextLyricsTokenLocked()
+    {
+        try { _lyricsCts.Cancel(); } catch { }
+        _lyricsCts.Dispose();
+        _lyricsCts = new CancellationTokenSource();
+        return _lyricsCts.Token;
     }
 
     /// <summary>Clears track-specific state. The frame thread owns disposal of retired covers.</summary>
@@ -1343,6 +1416,8 @@ internal static class SkiaMode
 
             _trackKey = null;
             ++_trackGeneration;
+            NextLyricsTokenLocked();
+            _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, null);
             ClearTrackDetailsLocked();
             _title = _artist = "";
             _hasTrack = _playing = false;
@@ -1354,11 +1429,11 @@ internal static class SkiaMode
 
     private static string Fmt(TimeSpan t) => t <= TimeSpan.Zero ? "--:--" : $"{(int)t.TotalMinutes:00}:{t.Seconds:00}";
 
-    private static async Task LoadLyricsAsync(TrackInfo t, long generation)
+    private static async Task LoadLyricsAsync(TrackInfo t, long generation, CancellationToken ct)
     {
         lock (Gate)
         {
-            if (generation != _trackGeneration) return;
+            if (ct.IsCancellationRequested || generation != _trackGeneration) return;
             Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
             _lyricsKind = LyricsKind.None; _lyricsLoading = true;
             _plainLyrics = ""; _lyricsStatus = ""; _lyricsCredit = "";
@@ -1368,7 +1443,11 @@ internal static class SkiaMode
         try
         {
             var q = new LyricsQuery(t.Title, t.Artist, t.Album, t.Duration, t.SpotifyId);
-            result = await Lyrics.GetAsync(q, Settings.Current, CancellationToken.None);
+            result = await Lyrics.GetAsync(q, Settings.Current, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return; // superseded by a newer track or source switch; publish nothing
         }
         catch (Exception ex)
         {
@@ -1380,7 +1459,7 @@ internal static class SkiaMode
         // synced results, and only while this request still belongs to the current track.
         lock (Gate)
         {
-            if (generation != _trackGeneration) return;
+            if (ct.IsCancellationRequested || generation != _trackGeneration) return;
             Lines.Clear(); Times.Clear(); LineWords.Clear(); LineEnds.Clear(); _hasLyrics = false;
             _lyricsKind = result.Kind;
             _lyricsLoading = false;
@@ -1411,16 +1490,25 @@ internal static class SkiaMode
     {
         var t = await Smtc.GetCurrentTrackAsync();
         long generation;
+        CancellationToken token;
         lock (Gate)
         {
             if (t == null || !t.HasTrack) { ClearTrackDetailsLocked(); return; }
             generation = _trackGeneration;
+            token = NextLyricsTokenLocked();
         }
-        await LoadLyricsAsync(t, generation);
+        await LoadLyricsAsync(t, generation, token);
     }
 
     private static void EnsureCapture()
     {
+        if (!Settings.Current.VisualizerEnabled)
+        {
+            _capture?.Stop();
+            _capture = null;
+            _capturePid = 0;
+            return;
+        }
         var pid = ProcessLoopbackCapture.FindSpotifyProcessId();
         if (pid == null) return;
         if (_capture != null && _capture.IsRunning && _capturePid == pid.Value) return;

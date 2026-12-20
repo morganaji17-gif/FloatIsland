@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net.Http;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Win32;
@@ -25,6 +26,7 @@ public sealed class UpdateService
     /// <summary>Preferred upgrade asset; falls back to the zip when it is missing.</summary>
     private const string SetupAsset = "FloatIsland.Setup.exe";
     private const string ZipAsset = "FloatIsland-win-x64.zip";
+    private const string SumsAsset = "SHA256SUMS.txt";
 
     private static readonly HttpClient Http = CreateClient();
 
@@ -118,7 +120,7 @@ public sealed class UpdateService
     /// <summary>A release newer than the running build, with whatever assets it carries.</summary>
     public sealed record UpdateInfo(
         Version Version, string Tag, string? Title, string? Notes, string? PageUrl,
-        string? SetupUrl, string? ZipUrl)
+        string? SetupUrl, string? ZipUrl, string? SumsUrl = null)
     {
         public string Label => $"v{Version.Major}.{Version.Minor}.{Version.Build}";
         /// <summary>True when this release carries something the app can install by itself.</summary>
@@ -144,7 +146,7 @@ public sealed class UpdateService
             if (!TryParseTag(tag, out var version)) return null;
             if (version <= current) return null;
 
-            string? setup = null, zip = null;
+            string? setup = null, zip = null, sums = null;
             if (root.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
                 foreach (var a in assets.EnumerateArray())
                 {
@@ -153,10 +155,11 @@ public sealed class UpdateService
                     if (url == null) continue;
                     if (name == SetupAsset) setup = url;
                     else if (name == ZipAsset) zip = url;
+                    else if (name == SumsAsset) sums = url;
                 }
 
             var info = new UpdateInfo(version, tag, Str(root, "name"), Str(root, "body"),
-                                      Str(root, "html_url") ?? ReleasePage, setup, zip);
+                                      Str(root, "html_url") ?? ReleasePage, setup, zip, sums);
             Log.Info($"[update] {info.Tag} available (running {CurrentLabel})");
             return info;
         }
@@ -189,6 +192,27 @@ public sealed class UpdateService
             }
 
             Log.Info($"[update] installer downloaded: {file}");
+
+            // Never execute a binary pulled from the network without checking it against the
+            // release's own SHA256SUMS.txt. The build is unsigned, so this checksum is the one
+            // integrity statement the release makes; missing sums are refused, not skipped.
+            string actual = await Sha256HexAsync(file, ct);
+            string? sumsText = null;
+            if (!string.IsNullOrEmpty(info.SumsUrl))
+            {
+                using var sumsResp = await Http.GetAsync(info.SumsUrl, ct);
+                if (sumsResp.IsSuccessStatusCode) sumsText = await sumsResp.Content.ReadAsStringAsync(ct);
+            }
+            string? expected = sumsText == null ? null : ParseSumsFor(sumsText, SetupAsset);
+            if (expected == null || !string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(file); } catch { }
+                Log.Error($"[update] checksum verification failed " +
+                          $"({(expected == null ? "no SHA256SUMS entry" : "mismatch")}); deleted {file}");
+                return false;
+            }
+            Log.Info($"[update] installer SHA-256 verified: {actual}");
+
             // --dir is the whole point: upgrading into the folder we are already running from,
             // rather than letting setup fall back to its default location and leave a twin.
             // --silent because the balloon already asked; --launch so the island comes back.
@@ -205,6 +229,39 @@ public sealed class UpdateService
             Log.Warn("[update] installer download: " + ex.Message);
             return false;
         }
+    }
+
+    /// <summary>Finds <paramref name="fileName"/> in a <c>sha256sum</c>-style listing and
+    /// returns its lowercase hex digest. Accepts the GNU two-space separator and the binary
+    /// <c>*</c> marker, CRLF or LF, case-insensitive filename; rejects malformed lines.</summary>
+    internal static string? ParseSumsFor(string sumsText, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(sumsText) || string.IsNullOrWhiteSpace(fileName)) return null;
+        foreach (var raw in sumsText.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length < 66) continue;
+            int sep = 0;
+            while (sep < line.Length && !char.IsWhiteSpace(line[sep])) sep++;
+            if (sep != 64) continue;
+            bool hex = true;
+            for (int i = 0; i < 64; i++)
+                if (!Uri.IsHexDigit(line[i])) { hex = false; break; }
+            if (!hex) continue;
+            var rest = line[sep..].TrimStart();
+            if (rest.StartsWith('*')) rest = rest[1..];
+            if (!string.Equals(rest, fileName, StringComparison.OrdinalIgnoreCase)) continue;
+            return line[..64].ToLowerInvariant();
+        }
+        return null;
+    }
+
+    internal static async Task<string> Sha256HexAsync(string path, CancellationToken ct)
+    {
+        await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
+                                            81920, useAsync: true);
+        var hash = await SHA256.HashDataAsync(fs, ct);
+        return Convert.ToHexString(hash).ToLowerInvariant();
     }
 
     /// <summary>Opens the release page in the default browser (used when there is nothing
