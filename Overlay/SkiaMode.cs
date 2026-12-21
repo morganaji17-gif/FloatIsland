@@ -203,6 +203,7 @@ internal static class SkiaMode
         _window.OnLeftDown = BeginSliderDrag;
         _window.OnDrag = ApplySlider;
         _window.OnLeftUp = EndSliderDrag;
+        _window.OnWheel = OnWheel;
 
         _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, null);
         RebuildMenu();
@@ -223,7 +224,11 @@ internal static class SkiaMode
         {
             _vol = v; _volMuted = m;
             _volumeUntil = Environment.TickCount64 + VolumeHoldMs;
-            if (_surface != Surface.Menu) { _beforeMenu = _surface; SetSurface(Surface.Volume); }
+            // A change made from inside Volume (drag/wheel/mute) or Update must not bounce the
+            // surface stack; Menu stays open too.
+            if (_surface is Surface.Volume or Surface.Menu or Surface.Update) return;
+            _beforeMenu = _surface;
+            SetSurface(Surface.Volume);
         };
         _vol = AudioOutput.Volume; _volMuted = AudioOutput.Muted;
 
@@ -281,6 +286,9 @@ internal static class SkiaMode
     private static readonly UpdateService Updater = new();
     private static UpdateService.UpdateInfo? _pendingUpdate;
     private static bool _updateCheckRunning;
+    private static volatile bool _downloadingUpdate;
+    private static volatile int _updatePercent = -1;
+    private static volatile string _updateLabel = "";
 
     /// <summary>Built fresh on every right-click so the menu reflects live state (startup flag,
     /// a waiting update) instead of whatever was true when the icon was added.</summary>
@@ -300,7 +308,11 @@ internal static class SkiaMode
         // An MSIX install is updated by the App Installer, not by this app downloading a setup
         // binary, so the rows simply are not there.
         if (!UpdateService.IsPackaged)
+        {
             items.Add(new(_pendingUpdate == null ? "Check for updates" : $"Update to {_pendingUpdate.Label}\u2026"));
+            if (_pendingUpdate != null)
+                items.Add(new($"Skip {_pendingUpdate.Label}"));
+        }
 
         items.Add(new("", Separator: true));
         items.Add(new($"About Float Island {UpdateService.CurrentLabel}"));
@@ -329,6 +341,12 @@ internal static class SkiaMode
                 RebuildMenu();
                 return;
             case "Check for updates":
+                // A manual check overrides an earlier "Skip this version".
+                if (Settings.Current.SkippedUpdateVersion.Length > 0)
+                {
+                    Settings.Current.SkippedUpdateVersion = string.Empty;
+                    Settings.Save();
+                }
                 _ = CheckForUpdatesAsync(userInitiated: true);
                 return;
             case "Quit":
@@ -336,6 +354,7 @@ internal static class SkiaMode
                 return;
         }
 
+        if (label.StartsWith("Skip ", StringComparison.Ordinal)) { SkipPendingUpdate(); return; }
         if (label.StartsWith("Update to ", StringComparison.Ordinal)) { _ = InstallUpdateAsync(); return; }
         if (label.StartsWith("About ", StringComparison.Ordinal))
             _window.ShowBalloon($"Float Island {UpdateService.CurrentLabel}",
@@ -369,6 +388,13 @@ internal static class SkiaMode
             if (userInitiated) _window.ShowBalloon("Float Island", "Checking for updates\u2026");
             _pendingUpdate = await Updater.CheckAsync(UpdateService.Current);
 
+            if (_pendingUpdate != null &&
+                UpdateService.IsVersionSkipped(_pendingUpdate.Version, Settings.Current.SkippedUpdateVersion))
+            {
+                Log.Info($"[update] {_pendingUpdate.Label} skipped by user");
+                _pendingUpdate = null;
+            }
+
             if (_pendingUpdate == null)
             {
                 if (userInitiated)
@@ -381,6 +407,21 @@ internal static class SkiaMode
         }
         catch (Exception ex) { Log.Debug("[update] " + ex.Message); }
         finally { _updateCheckRunning = false; }
+    }
+
+    /// <summary>Remembers the offered release as skipped so background checks stay quiet.
+    /// A manual "Check for updates" clears it again.</summary>
+    private static void SkipPendingUpdate()
+    {
+        var info = _pendingUpdate;
+        if (info == null) return;
+        string version = $"{info.Version.Major}.{info.Version.Minor}.{info.Version.Build}";
+        Settings.Current.SkippedUpdateVersion = version;
+        Settings.Save();
+        _pendingUpdate = null;
+        Log.Info($"[update] skipped {version}");
+        _window.ShowBalloon("Update skipped",
+            $"Float Island {info.Label} will not be offered again. Choose Check for updates to re-enable.");
     }
 
     /// <summary>Downloads the setup asset and hands over to it. Falls back to the release page
@@ -414,16 +455,59 @@ internal static class SkiaMode
 
         _window.ShowBalloon("Downloading update",
             $"Float Island {info.Label} \u2014 the app closes, updates in place and restarts.");
-        if (await Updater.DownloadAndRunInstallerAsync(info, target))
+
+        // The download lives in its own island surface with a real byte counter, instead of
+        // going quiet behind a single balloon that disappears after a few seconds.
+        if (_surface is not (Surface.Update or Surface.Volume or Surface.Menu)) _beforeMenu = _surface;
+        _updateLabel = $"Downloading {info.Label}\u2026";
+        _updatePercent = -1;
+        _downloadingUpdate = true;
+        SetSurface(Surface.Update);
+
+        try
         {
-            Log.Info($"[update] handing over to the installer for '{target}'");
-            _window.Close();     // the installer replaces the files this process is holding open
+            int lastBucket = -1;
+            long lastTip = 0;
+            bool ok = await Updater.DownloadAndRunInstallerAsync(info, target, (received, total) =>
+            {
+                int pct = UpdateService.PercentOf(received, total);
+                _updatePercent = pct;
+                if (pct >= 0)
+                {
+                    int bucket = pct / 25;
+                    if (bucket != lastBucket)
+                    {
+                        lastBucket = bucket;
+                        Log.Info($"[update] download {pct}% ({received}/{total} bytes)");
+                    }
+                }
+                long now = Environment.TickCount64;
+                if (now - lastTip >= 250)
+                {
+                    lastTip = now;
+                    _window.UpdateTrayTip(pct >= 0
+                        ? $"Float Island - downloading {info.Label} ({pct}%)"
+                        : $"Float Island - downloading {info.Label}");
+                }
+            });
+
+            if (ok)
+            {
+                Log.Info($"[update] handing over to the installer for '{target}'");
+                _window.Close();     // the installer replaces the files this process is holding open
+            }
+            else
+            {
+                _window.ShowBalloon("Update failed", "Could not download the installer. Opening the release page.",
+                                    warning: true);
+                UpdateService.OpenReleasePage(info.PageUrl);
+            }
         }
-        else
+        finally
         {
-            _window.ShowBalloon("Update failed", "Could not download the installer. Opening the release page.",
-                                warning: true);
-            UpdateService.OpenReleasePage(info.PageUrl);
+            _downloadingUpdate = false;
+            _updatePercent = -1;
+            _window.UpdateTrayTip($"Float Island {UpdateService.CurrentLabel} - left click to show");
         }
     }
 
@@ -480,7 +564,7 @@ internal static class SkiaMode
 
         // Show/hide with a fade + shrink (instant ShowWindow on start, animated on pause).
         bool forced = now < _forceShowUntil;
-        bool want = !_fullscreen && (_playing || (!Settings.Current.HideWhenMusicStops && _hasTrack) || forced);
+        bool want = !_fullscreen && (_playing || (!Settings.Current.HideWhenMusicStops && _hasTrack) || forced || _downloadingUpdate);
         if (want && !_shown)
         {
             _shown = true; _visAlpha = 0f; _window.Show2();
@@ -498,15 +582,16 @@ internal static class SkiaMode
         }
         if (!_shown) { _window.SetFrameInterval(200); return false; }
         _visScale = 0.70f + 0.30f * _visAlpha;
-        _window.SetFrameInterval(TimerMs);
 
         // the volume surface auto-dismisses back to whatever was showing before
         if (_surface == Surface.Volume && now > _volumeUntil) SetSurface(_beforeMenu);
+        // the update surface lives only for the length of the download
+        if (_surface == Surface.Update && !_downloadingUpdate) SetSurface(_beforeMenu);
 
         if (Settings.Current.MonitorIndex < 0 && now - _lastMonCheck > 300) { _lastMonCheck = now; _window.FollowCursorMonitor(); }
 
         if (!_mouseInside && _surface != Surface.Collapsed && _surface != Surface.Menu
-            && _surface != Surface.Settings
+            && _surface != Surface.Settings && _surface != Surface.Volume && _surface != Surface.Update
             && _leftAt != 0 && now - _leftAt > CollapseAfterMs)
             SetSurface(Surface.Collapsed);
 
@@ -548,6 +633,9 @@ internal static class SkiaMode
             f.Beat = visualizer ? Levels.Beat : 0f;
             f.LyricsOffsetMs = _lyricsOffsetMs;
             f.Volume = _vol; f.VolumeMuted = _volMuted;
+            f.VisualizerStyle = Settings.Current.VisualizerStyle;
+            f.UpdateProgress = _updatePercent < 0 ? -1f : _updatePercent / 100f;
+            f.UpdateLabel = _updateLabel;
         }
 
         // ── page reveal (staggered lyric rows) + active-line fade
@@ -584,15 +672,19 @@ internal static class SkiaMode
         float targetW = _surface == Surface.Collapsed ? _renderer.CollapsedWidthPx(f.Line, s)
                      : _surface == Surface.Music ? 432 * s
                      : _surface == Surface.Lyrics ? 576 * s
-                     : _surface == Surface.Volume ? 236 * s : 316 * s;
+                     : _surface == Surface.Volume ? 236 * s
+                     : _surface == Surface.Update ? 300 * s : 316 * s;
         float targetH = _surface == Surface.Collapsed ? 36 * s
                      : _surface == Surface.Menu ? IslandRenderer.MenuHeightPx(Menu.Length) * s
                      : _surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(_lyricsSourceExpanded) * s
-                     : _surface == Surface.Volume ? 44 * s : 176 * s;
+                     : _surface == Surface.Volume ? 44 * s
+                     : _surface == Surface.Update ? 72 * s : 176 * s;
         float targetR = _surface == Surface.Collapsed ? 18 * s : _surface == Surface.Menu ? 26 * s
                      : _surface == Surface.Settings ? 28 * s
-                     : _surface == Surface.Volume ? 22 * s : 32 * s;
-        float targetF = _surface == Surface.Collapsed || _surface == Surface.Volume ? 16 * s : 28 * s;
+                     : _surface == Surface.Volume ? 22 * s
+                     : _surface == Surface.Update ? 24 * s : 32 * s;
+        float targetF = _surface == Surface.Collapsed || _surface == Surface.Volume ? 16 * s
+                     : _surface == Surface.Update ? 22 * s : 28 * s;
 
         Step(targetW, ref _mw, ref _vw, dt);
         Step(targetH, ref _mh, ref _vh, dt);
@@ -610,16 +702,32 @@ internal static class SkiaMode
         UpdateWash(f, dt);
 
         // body follows the album colour
-        Step(_hasTint ? 0.62f : 0f, ref _tintAmt, ref _vtint, dt);
+        float tintTarget = _hasTint ? 0.62f : 0f;
+        Step(tintTarget, ref _tintAmt, ref _vtint, dt);
         f.Tint = _tint;
         f.TintAmount = _tintAmt;
+
+        // Idle optimisation: the 8 ms tick only earns its keep while something is moving.
+        // Paused, fully settled and untouched drops to a 50 ms tick (~20 fps) instead of
+        // repainting an identical frame 120 times a second.
+        bool interacting = _mouseInside || _dragScale || _dragOpacity || _dragVolume || _downloadingUpdate;
+        bool settled = Math.Abs(_mw - targetW) < 0.5f && Math.Abs(_mh - targetH) < 0.5f
+            && Math.Abs(_mr - targetR) < 0.5f && Math.Abs(_mf - targetF) < 0.5f
+            && Math.Abs(_visAlpha - (want ? 1f : 0f)) < 0.001f
+            && Math.Abs(_tintAmt - tintTarget) < 0.001f
+            && _washAlpha < 0.01f
+            && f.LineGlow < 0.01f
+            && f.MarqueeOffset >= -0.5f;
+        _window.SetFrameInterval((uint)IslandTiming.FrameIntervalMs(_playing, settled, interacting));
 
         // hover
         f.Hover = _mouseInside ? HitControl(_mouseX, _mouseY) : -1;
         f.MenuHover = _mouseInside && _surface == Surface.Menu ? HitMenuRow(_mouseX, _mouseY) : -1;
         _hover = f.Hover; _menuHover = f.MenuHover;
         bool settingsHot = _mouseInside && _surface == Surface.Settings && SettingsHot(_mouseX, _mouseY);
-        _window.CursorKind = (_surface == Surface.Collapsed || f.Hover >= 0 || f.MenuHover >= 0 || settingsHot) ? 1 : 0;
+        bool volumeHot = _mouseInside && _surface == Surface.Volume
+            && (Inside(_hit.VolumeMute, _mouseX, _mouseY) || Inside(_hit.VolumeTrack, _mouseX, _mouseY));
+        _window.CursorKind = (_surface == Surface.Collapsed || f.Hover >= 0 || f.MenuHover >= 0 || settingsHot || volumeHot) ? 1 : 0;
 
         // Settings surface: live values + the fixed accent theme (null = follow cover art).
         f.UiScale = Settings.Current.UiScale;
@@ -645,6 +753,20 @@ internal static class SkiaMode
         if (surface == null) return false;
         _renderer.Render(surface.Canvas, _window.Width, _window.Height, s, f, _hit, morph);
         surface.Canvas.Flush();
+
+        // Only the body catches the mouse. The shadow/glow halo is alpha > 0 in the layered
+        // window, and WM_NCHITTEST's HTTRANSPARENT never crossed into another process, so the
+        // halo silently ate clicks aimed at the app underneath. Poll the pointer and flip
+        // WS_EX_TRANSPARENT: off over the body, on everywhere else.
+        var (px, py, overBody) = _window.PollPointer();
+        if (overBody)
+        {
+            _mouseInside = true; _mouseX = px; _mouseY = py;
+        }
+        else if (_mouseInside)
+        {
+            _mouseInside = false; _leftAt = now; _hover = -1; _menuHover = -1;
+        }
         return true;
     }
 
@@ -1016,6 +1138,15 @@ internal static class SkiaMode
 
         if (_surface == Surface.Settings) { ClickSettings(x, y); return; }
 
+        if (_surface == Surface.Volume)
+        {
+            if (Inside(_hit.VolumeMute, x, y)) { AudioOutput.ToggleMute(); return; }
+            if (Inside(_hit.VolumeTrack, x, y)) { ApplyVolumeAt(x); return; }
+            SetSurface(_beforeMenu);
+            return;
+        }
+        if (_surface == Surface.Update) return;
+
         if (_surface == Surface.Collapsed) { SetSurface(Surface.Music); return; }
 
         if (Inside(_hit.LyricsToggle, x, y)) { SetSurface(_surface == Surface.Lyrics ? Surface.Music : Surface.Lyrics); return; }
@@ -1102,6 +1233,16 @@ internal static class SkiaMode
                 return;
             }
 
+        // visualizer style cycles Bars -> Dots -> Pulse
+        if (Inside(_hit.SettingsVisualizer, x, y))
+        {
+            Settings.Current.VisualizerStyle = IslandTiming.NextVisualizerStyle(Settings.Current.VisualizerStyle);
+            Settings.Save();
+            Log.Info($"[skia] visualizer style {Settings.Current.VisualizerStyle}");
+            SetSurface(Surface.Settings);
+            return;
+        }
+
         // lyrics source selector: the value row toggles the option list; each option commits
         // the setting and refetches lyrics for the track that is already playing.
         if (Inside(_hit.SettingsLyricsSource, x, y))
@@ -1143,14 +1284,47 @@ internal static class SkiaMode
     }
 
     // Settings sliders: click-and-drag anywhere on the row band. Values are saved on release.
-    private static bool _dragScale, _dragOpacity;
+    // The Volume surface reuses the same drag pipeline for its track.
+    private static bool _dragScale, _dragOpacity, _dragVolume;
 
     private static bool BeginSliderDrag(float x, float y)
     {
+        if (_surface == Surface.Volume)
+        {
+            if (Inside(_hit.VolumeTrack, x, y)) { _dragVolume = true; ApplyVolumeAt(x); return true; }
+            return false;
+        }
         if (_surface != Surface.Settings) return false;
         if (Inside(_hit.SettingsScale, x, y)) { _dragScale = true; ApplySlider(x, y); return true; }
         if (Inside(_hit.SettingsOpacity, x, y)) { _dragOpacity = true; ApplySlider(x, y); return true; }
         return false;
+    }
+
+    /// <summary>Maps a pointer x on the Volume track to a 0..1 scalar and applies it.</summary>
+    private static void ApplyVolumeAt(float x)
+    {
+        float s = (float)_window.Scale * (float)Settings.Current.UiScale;
+        var t = _hit.VolumeTrack;
+        float frac = IslandTiming.SliderFraction(x, t.Left, t.Width, 4 * s);
+        float v = (float)IslandTiming.SliderValue(frac, 0, 1, 0.01);
+        if (Math.Abs(v - _vol) < 0.0005f && !_volMuted) return;
+        _vol = v; _volMuted = false;
+        _volumeUntil = Environment.TickCount64 + VolumeHoldMs;
+        AudioOutput.SetVolume(v);
+    }
+
+    /// <summary>Wheel over the island body: one notch = 4% master volume, and the Volume
+    /// surface peeks for its usual hold window. Ignored on the menu/settings/update panels.</summary>
+    private static void OnWheel(int delta)
+    {
+        if (_surface is not (Surface.Collapsed or Surface.Music or Surface.Lyrics or Surface.Volume)) return;
+        float next = IslandTiming.WheelVolume(_vol, delta);
+        if (Math.Abs(next - _vol) < 0.0005f && !_volMuted) return;
+        if (_surface != Surface.Volume) _beforeMenu = _surface;
+        _vol = next; _volMuted = false;
+        _volumeUntil = Environment.TickCount64 + VolumeHoldMs;
+        AudioOutput.SetVolume(next);
+        SetSurface(Surface.Volume);
     }
 
     private static void ApplySlider(float x, float y)
@@ -1182,6 +1356,12 @@ internal static class SkiaMode
 
     private static void EndSliderDrag()
     {
+        if (_dragVolume)
+        {
+            _dragVolume = false;
+            _volumeUntil = Environment.TickCount64 + VolumeHoldMs;
+            return;
+        }
         if (!_dragScale && !_dragOpacity) return;
         _dragScale = _dragOpacity = false;
         Settings.Save();
@@ -1192,7 +1372,7 @@ internal static class SkiaMode
     {
         if (Inside(_hit.SettingsBack, x, y)) return true;
         if (Inside(_hit.SettingsMonMinus, x, y) || Inside(_hit.SettingsMonPlus, x, y)) return true;
-        if (Inside(_hit.SettingsLyricsSource, x, y)) return true;
+        if (Inside(_hit.SettingsLyricsSource, x, y) || Inside(_hit.SettingsVisualizer, x, y)) return true;
         foreach (var r in _hit.SettingsLyricsOptions) if (Inside(r, x, y)) return true;
         foreach (var r in _hit.SettingsSwatches) if (Inside(r, x, y)) return true;
         return Inside(_hit.SettingsScale, x, y) || Inside(_hit.SettingsOpacity, x, y);
@@ -1202,7 +1382,8 @@ internal static class SkiaMode
 
     private static void SetSurface(Surface s)
     {
-        if (s != Surface.Menu) _beforeMenu = s;
+        // Volume and Update are transient: only a real surface becomes the menu's return target.
+        if (s is not (Surface.Menu or Surface.Volume or Surface.Update)) _beforeMenu = s;
         _surface = s;
         _scrollSpring.SetGoal(0f, snap: true);
         _leftAt = Environment.TickCount64;
@@ -1652,6 +1833,7 @@ internal static class SkiaMode
             if (surface == null) { Log.Error("[demo] SKSurface.Create failed"); return false; }
             renderer.Render(surface.Canvas, window.Width, window.Height, s, f, hit, morph);
             surface.Canvas.Flush();
+            window.PollPointer();
             frames++;
 
             if (frames == 20)
@@ -1749,6 +1931,11 @@ internal static class SkiaMode
         f.Karaoke = 0.55f; f.WordKaraoke = 0.55f;
         ShotOne(r, dir, 650, 120, s, Surface.Collapsed, "collapsed-linesweep", f);
 
+        // alternative visualizer styles in the pill
+        f.VisualizerStyle = VisualizerStyle.Dots;
+        ShotOne(r, dir, 650, 120, s, Surface.Collapsed, "collapsed-dots", f);
+        f.VisualizerStyle = VisualizerStyle.Bars;
+
         // Proof that the collapsed pill follows a long lyric instead of clipping at a fixed
         // width: with a long line it grows toward the 640 DIP cap (the window is 720).
         f.Line = "We've come a long way from where we began and I'll tell you all about it when I see you again";
@@ -1760,10 +1947,23 @@ internal static class SkiaMode
         f.LineGlow = 0.75f;
         f.Words = pillWords;
         ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music", f);
+        f.VisualizerStyle = VisualizerStyle.Dots;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music-dots", f);
+        f.VisualizerStyle = VisualizerStyle.Pulse;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Music, "music-pulse", f);
+        f.VisualizerStyle = VisualizerStyle.Bars;
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu", f);
         f.Volume = 0.62f;
         ShotOne(r, dir, WinW, WinH, s, Surface.Volume, "volume", f);
+
+        // update download surface: determinate percent bar and indeterminate runner
+        f.UpdateLabel = "Downloading v2.2.22\u2026";
+        f.UpdateProgress = 0.62f;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Update, "update", f);
+        f.UpdateProgress = -1f;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Update, "update-indeterminate", f);
+        f.UpdateLabel = "";
 
         // settings surface - the body is taller than the standard 240 DIP window, so each shot is
         // taken at the height the window is grown to (see SkiaMode.FitWindowHeight); proving the
@@ -1772,11 +1972,14 @@ internal static class SkiaMode
         f.UiScale = 1.05; f.Opacity = 0.95; f.MonitorIndex = 0; f.MonitorCount = 2;
         f.Accent = AccentMode.Green;
         f.AccentOverride = IslandRenderer.AccentColorFor(AccentMode.Green);
+        f.VisualizerStyle = VisualizerStyle.Dots;
         ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx()), s, Surface.Settings, "settings", f);
         f.LyricsSourceExpanded = true;
         f.LyricsSource = LyricsSource.Ttml;
+        f.VisualizerStyle = VisualizerStyle.Pulse;
         ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx(true)), s, Surface.Settings, "settings-source", f);
         f.LyricsSourceExpanded = false;
+        f.VisualizerStyle = VisualizerStyle.Bars;
         f.AccentOverride = null;
 
         // proof that the body colour follows the cover
@@ -1984,14 +2187,17 @@ internal static class SkiaMode
     {
         f.Surface = surf;
         int w = (int)(wDip * s), h = (int)(hDip * s);
-        float bodyW = surf switch { Surface.Collapsed => r.CollapsedWidthPx(f.Line, s), Surface.Music => 432 * s, Surface.Lyrics => 576 * s, Surface.Volume => 236 * s, _ => 316 * s };
+        float bodyW = surf switch { Surface.Collapsed => r.CollapsedWidthPx(f.Line, s), Surface.Music => 432 * s, Surface.Lyrics => 576 * s, Surface.Volume => 236 * s, Surface.Update => 300 * s, _ => 316 * s };
         float bodyH = surf == Surface.Collapsed ? 36 * s
             : surf == Surface.Menu ? IslandRenderer.MenuHeightPx(f.MenuLabels.Length) * s
             : surf == Surface.Settings ? IslandRenderer.SettingsHeightPx(f.LyricsSourceExpanded) * s
-            : surf == Surface.Volume ? 44 * s : 176 * s;
+            : surf == Surface.Volume ? 44 * s
+            : surf == Surface.Update ? 72 * s : 176 * s;
         float rb = surf == Surface.Collapsed ? 18 * s : surf == Surface.Menu ? 26 * s
-            : surf == Surface.Settings ? 28 * s : surf == Surface.Volume ? 22 * s : 32 * s;
-        float flare = (surf == Surface.Collapsed || surf == Surface.Volume) ? 16 * s : 28 * s;
+            : surf == Surface.Settings ? 28 * s : surf == Surface.Volume ? 22 * s
+            : surf == Surface.Update ? 24 * s : 32 * s;
+        float flare = surf == Surface.Collapsed || surf == Surface.Volume ? 16 * s
+            : surf == Surface.Update ? 22 * s : 28 * s;
 
         var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
         using var surface = SKSurface.Create(info);
@@ -2031,9 +2237,12 @@ internal static class SkiaMode
         yield return ("next", hit.Next);
         yield return ("lyrics toggle", hit.LyricsToggle);
         yield return ("seek track", hit.SeekTrack);
+        yield return ("volume mute", hit.VolumeMute);
+        yield return ("volume track", hit.VolumeTrack);
         for (int i = 0; i < hit.MenuRows.Length; i++) yield return ($"menu row {i}", hit.MenuRows[i]);
         yield return ("scale slider", hit.SettingsScale);
         yield return ("opacity slider", hit.SettingsOpacity);
+        yield return ("visualizer", hit.SettingsVisualizer);
         yield return ("lyrics source", hit.SettingsLyricsSource);
         yield return ("monitor -", hit.SettingsMonMinus);
         yield return ("monitor +", hit.SettingsMonPlus);

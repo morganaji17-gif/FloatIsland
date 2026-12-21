@@ -247,9 +247,13 @@ internal static class SelfTest
         Eq(IslandRenderer.LyricsSourceOrder.Length, 6, "lyrics source picker: six entries");
         Eq(IslandRenderer.LyricsSourceOrder[2], LyricsSource.Spicy, "lyrics source picker: Spicy option order");
         Eq(IslandRenderer.SettingsSourceListShift, 128f, "settings: six source rows fit without overlap");
+        Eq(IslandRenderer.SettingsHeightPx(false), 292f, "settings: closed body includes the visualizer row");
         Eq(IslandRenderer.SettingsHeightPx(true),
            IslandRenderer.SettingsHeightPx() + IslandRenderer.SettingsSourceListShift,
            "settings: the open source list grows the body by the rows it pushes down");
+        Eq(IslandRenderer.VisualizerStyleLabel(VisualizerStyle.Bars), "Bars", "visualizer: Bars label");
+        Eq(IslandRenderer.VisualizerStyleLabel(VisualizerStyle.Dots), "Dots", "visualizer: Dots label");
+        Eq(IslandRenderer.VisualizerStyleLabel(VisualizerStyle.Pulse), "Pulse", "visualizer: Pulse label");
         Eq(SkiaMode.WindowHeightDipFor(Surface.Settings, true), IslandRenderer.SettingsHeightPx(true),
            "settings: the overlay window grows to the open source list");
         Check(SkiaMode.WindowHeightDipFor(Surface.Settings, false) >= IslandRenderer.SettingsHeightPx(false)
@@ -276,6 +280,8 @@ internal static class SelfTest
             MonitorIndex = -4,
             Accent = (AccentMode)999,
             LyricsSource = (LyricsSource)999,
+            VisualizerStyle = (VisualizerStyle)999,
+            SkippedUpdateVersion = "  v2.2.23  ",
         };
         SettingsManager.NormalizeForTest(settings);
         Eq(settings.UiScale, 1.0, "settings: non-finite scale defaults");
@@ -284,6 +290,8 @@ internal static class SelfTest
         Eq(settings.MonitorIndex, -1, "settings: monitor lower bound");
         Eq(settings.Accent, AccentMode.Album, "settings: invalid accent defaults");
         Eq(settings.LyricsSource, LyricsSource.Auto, "settings: invalid lyrics source defaults");
+        Eq(settings.VisualizerStyle, VisualizerStyle.Bars, "settings: invalid visualizer style defaults");
+        Eq(settings.SkippedUpdateVersion, "v2.2.23", "settings: skipped update version is trimmed");
 
         // ---- extended settings: vertical offset + per-track lyric nudges -----
         var ext = new AppSettings
@@ -567,6 +575,33 @@ internal static class SelfTest
         Eq(Math.Round(IslandTiming.SliderValue(0.5, 0.4, 1.0, 0.05), 2), 0.70, "slider: opacity midpoint snaps to step");
         Eq(Math.Round(IslandTiming.SliderValue(0.33, 0.4, 1.0, 0.05), 2), 0.60, "slider: opacity quantises to 0.05");
 
+        // ---- wheel volume, idle cadence, visualizer cycling -----------------
+        Eq(Math.Round(IslandTiming.WheelVolume(0.5f, 120), 3), 0.54, "wheel: one notch up adds 4%");
+        Eq(Math.Round(IslandTiming.WheelVolume(0.5f, -120), 3), 0.46, "wheel: one notch down removes 4%");
+        Eq(IslandTiming.WheelVolume(0.98f, 120), 1f, "wheel: volume clamps at max");
+        Eq(IslandTiming.WheelVolume(0.02f, -120), 0f, "wheel: volume clamps at min");
+        Eq(IslandTiming.WheelVolume(0.5f, 0), 0.5f, "wheel: zero delta leaves volume unchanged");
+        Check(IslandTiming.WheelVolume(0.5f, 60) > 0.5f && IslandTiming.WheelVolume(0.5f, 60) < 0.54f,
+              "wheel: high-resolution partial delta scales proportionally");
+
+        Eq(IslandTiming.FrameIntervalMs(false, true, false), IslandTiming.IdleFrameMs,
+           "cadence: paused, settled and untouched takes the idle tick");
+        Eq(IslandTiming.FrameIntervalMs(true, true, false), IslandTiming.FastFrameMs,
+           "cadence: playing stays on the fast tick");
+        Eq(IslandTiming.FrameIntervalMs(false, false, false), IslandTiming.FastFrameMs,
+           "cadence: an unsettled spring stays on the fast tick");
+        Eq(IslandTiming.FrameIntervalMs(false, true, true), IslandTiming.FastFrameMs,
+           "cadence: interaction stays on the fast tick");
+        Eq(IslandTiming.FastFrameMs, 8, "cadence: fast tick is 8 ms");
+        Eq(IslandTiming.IdleFrameMs, 50, "cadence: idle tick is 50 ms");
+
+        Eq(IslandTiming.NextVisualizerStyle(VisualizerStyle.Bars), VisualizerStyle.Dots,
+           "visualizer cycle: Bars -> Dots");
+        Eq(IslandTiming.NextVisualizerStyle(VisualizerStyle.Dots), VisualizerStyle.Pulse,
+           "visualizer cycle: Dots -> Pulse");
+        Eq(IslandTiming.NextVisualizerStyle(VisualizerStyle.Pulse), VisualizerStyle.Bars,
+           "visualizer cycle: Pulse -> Bars");
+
         // ---- lyrics cache --------------------------------------------------
         var baseQ = new LyricsQuery("Hello World", "Artist", "Album", TimeSpan.FromSeconds(180.2), "sp1");
         var sameQ = new LyricsQuery("  hello world ", "ARTIST", " album ", TimeSpan.FromSeconds(179.8), "SP1");
@@ -639,6 +674,29 @@ internal static class SelfTest
         }
         finally { try { File.Delete(hashFile); } catch { } }
 
+        Eq(UpdateService.PercentOf(0, 1000), 0, "update: progress starts at 0%");
+        Eq(UpdateService.PercentOf(500, 1000), 50, "update: progress reports halfway");
+        Eq(UpdateService.PercentOf(1000, 1000), 100, "update: progress reaches 100%");
+        Eq(UpdateService.PercentOf(1500, 1000), 100, "update: overshoot clamps at 100%");
+        Eq(UpdateService.PercentOf(10, 0), -1, "update: unknown total is indeterminate");
+        Eq(UpdateService.PercentOf(10, -1), -1, "update: negative total is indeterminate");
+        Eq(UpdateService.PercentOf(1, 1000), 0, "update: below one percent floors at 0");
+
+        Check(UpdateService.IsVersionSkipped(new Version(2, 2, 22), "2.2.22"),
+              "update skip: exact version is skipped");
+        Check(UpdateService.IsVersionSkipped(new Version(2, 2, 22), "v2.2.22"),
+              "update skip: leading v is accepted");
+        Check(UpdateService.IsVersionSkipped(new Version(2, 2, 22), " 2.2.23 "),
+              "update skip: skipping a newer version also skips older offers");
+        Check(!UpdateService.IsVersionSkipped(new Version(2, 2, 23), "2.2.22"),
+              "update skip: a newer release than the skipped one is offered again");
+        Check(!UpdateService.IsVersionSkipped(new Version(2, 2, 22), ""),
+              "update skip: empty stored version skips nothing");
+        Check(!UpdateService.IsVersionSkipped(new Version(2, 2, 22), null),
+              "update skip: null stored version skips nothing");
+        Check(!UpdateService.IsVersionSkipped(new Version(2, 2, 22), "not-a-version"),
+              "update skip: malformed stored version is ignored");
+
         // ---- AMLL sheet cache path + local listing cache -------------------
         string ttmlCacheRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "FloatIsland", "cache", "ttml");
@@ -666,6 +724,50 @@ internal static class SelfTest
             Eq(second.Length, 1, "local lyrics: listing cache serves repeats inside the TTL");
         }
         finally { try { Directory.Delete(dirLrc, true); } catch { } }
+
+        // ---- click-through around the island -------------------------------
+        // A layered window hit-tests by its alpha channel, so the shadow/glow halo (alpha > 0)
+        // used to swallow clicks aimed at the app underneath. The window stays interactive only
+        // while the pointer is over the body (or a drag is in progress).
+        Check(!OverlayWindow.WantsClickThrough(dragging: false, insideBody: true),
+              "click-through: pointer on the body keeps the window interactive");
+        Check(OverlayWindow.WantsClickThrough(dragging: false, insideBody: false),
+              "click-through: pointer in the shadow/glow halo lets clicks through");
+        Check(!OverlayWindow.WantsClickThrough(dragging: true, insideBody: false),
+              "click-through: an active drag keeps the window interactive");
+
+        var pointerIn = OverlayWindow.ClientPoint(1100, 40, left: 1000, top: 0, width: 720, height: 240);
+        Check(pointerIn.InWindow && pointerIn.X == 100 && pointerIn.Y == 40,
+              "click-through: screen pointer maps into client pixels");
+        var pointerLeft = OverlayWindow.ClientPoint(999, 40, left: 1000, top: 0, width: 720, height: 240);
+        Check(!pointerLeft.InWindow && pointerLeft.X == -1,
+              "click-through: pointer left of the window is outside");
+        var pointerBelow = OverlayWindow.ClientPoint(1100, 240, left: 1000, top: 0, width: 720, height: 240);
+        Check(!pointerBelow.InWindow, "click-through: pointer below the window is outside");
+        var pointerRight = OverlayWindow.ClientPoint(1720, 40, left: 1000, top: 0, width: 720, height: 240);
+        Check(!pointerRight.InWindow, "click-through: pointer on the far edge is outside");
+
+        // ---- wheel delta + per-monitor fullscreen gating --------------------
+        Eq(OverlayWindow.WheelDelta(120L << 16), 120, "wheel: positive notch delta decodes");
+        Eq(OverlayWindow.WheelDelta(0xFF880000L), -120, "wheel: negative notch delta decodes sign-extended");
+        Eq(OverlayWindow.WheelDelta(0), 0, "wheel: zero delta decodes to zero");
+
+        Check(!OverlayWindow.ShouldHideForForeground(new IntPtr(1), new IntPtr(2), true),
+              "fullscreen: foreground on another monitor does not hide the island");
+        Check(OverlayWindow.ShouldHideForForeground(new IntPtr(1), new IntPtr(1), true),
+              "fullscreen: same-monitor full coverage hides the island");
+        Check(!OverlayWindow.ShouldHideForForeground(new IntPtr(1), new IntPtr(1), false),
+              "fullscreen: same-monitor windowed app does not hide the island");
+        Check(!OverlayWindow.ShouldHideForForeground(IntPtr.Zero, new IntPtr(1), true),
+              "fullscreen: missing monitor handle never hides");
+        Check(OverlayWindow.CoversMonitor(0, 0, 1920, 1080, 0, 0, 1920, 1080),
+              "fullscreen: exact monitor rect counts as covering");
+        Check(OverlayWindow.CoversMonitor(-2, -2, 1922, 1082, 0, 0, 1920, 1080),
+              "fullscreen: 2px borderless slack still counts");
+        Check(!OverlayWindow.CoversMonitor(100, 0, 1920, 1080, 0, 0, 1920, 1080),
+              "fullscreen: a partial strip does not cover the monitor");
+        Check(!OverlayWindow.CoversMonitor(0, 0, 1920, 900, 0, 0, 1920, 1080),
+              "fullscreen: windowed height does not cover the monitor");
 
         // ---- Spotify session matching -------------------------------------
         Check(TrackInfo.IsSpotifyApp("Spotify.exe"), "spotify: Spotify.exe");

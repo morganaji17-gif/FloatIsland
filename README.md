@@ -37,17 +37,22 @@ continuous shape.
 - **Album tint** - the body follows the dominant colour of the cover art, with a soft
   coloured halo, a tinted progress bar and a matching menu accent.
 - **Real audio-reactive input** - Windows **process loopback capture** isolates Spotify's
-  rendered audio (not the microphone, not other apps) and drives the equaliser bars.
+  rendered audio (not the microphone, not other apps) and drives the visualizer, which can
+  be drawn as equaliser **Bars**, **Dots** or a **Pulse** ring.
+- **Scroll for volume** - the mouse wheel over the island changes master volume and peeks
+  the interactive Volume surface (click to mute, drag the track to set the level).
 - **A menu that feels native** - icon rows, inline on/off switches, the current output
   device, a lyric-timing stepper, and a version chip.
 - **Looks you can tune in place** - a Settings surface inside the island: size (0.80-1.40x),
   opacity, an accent theme (album-following or fixed green / blue / pink / amber / mono),
-  and which monitor it sits on. Sliders drag; nothing reopens a dialog.
+  a visualizer style (Bars / Dots / Pulse), the lyrics source and which monitor it sits on.
+  Sliders drag; nothing reopens a dialog.
 - **Global hotkeys** - `Ctrl+Alt+Space` / `Left` / `Right` for play-pause and track skip,
   with a quick visual peep so a keypress always has feedback.
-- **Out of the way** - hides itself while a fullscreen app is focused, and the overlay is
-  click-through outside the island body.
-- **Event-driven** - no metadata polling, and no frame is blitted while paused.
+- **Out of the way** - hides itself while a fullscreen app is focused on the same monitor, and
+  the overlay is click-through outside the island body.
+- **Event-driven** - no metadata polling, a slow idle tick when paused and settled, and no
+  frame is blitted while hidden.
 
 ## A closer look
 
@@ -91,7 +96,8 @@ changes size when you change **Size** (it grows with the content so nothing clip
   and the album wash fades in behind the text.
 - **Menu**: grouped rows, real switches, a chevron for navigation and a `vX.Y` chip.
 - **Settings**: two drag sliders (size, opacity), an accent swatch strip that previews the
-  live cover tint on the *Album* chip, and a monitor stepper.
+  live cover tint on the *Album* chip, a visualizer style pill (Bars / Dots / Pulse), the
+  lyrics-source picker and a monitor stepper.
 
 ## Requirements
 
@@ -304,7 +310,8 @@ The island hides itself whenever Spotify is not playing, so the tray icon is the
 | Music / Lyrics / Settings | opens that surface, even with nothing playing |
 | Launch at startup | toggles the `HKCU\...\Run` entry (the same one the installer writes) |
 | Check for updates | asks GitHub for the latest release; the row becomes *Update to vX* when there is one |
-| Update to vX | downloads `FloatIsland.Setup.exe`, verifies its SHA-256 against the release's `SHA256SUMS.txt`, then hands over to it - the app closes so the installer can replace it |
+| Update to vX | downloads `FloatIsland.Setup.exe` with an in-island progress surface and tray tooltip, verifies its SHA-256 against the release's `SHA256SUMS.txt`, then hands over to it - the app closes so the installer can replace it |
+| Skip vX | remembers the offered version so background checks stay quiet until a newer release appears or you run **Check for updates** again |
 | About Float Island vX | balloon with the running version |
 | Quit | exits |
 
@@ -322,19 +329,24 @@ file and refuses to run it.
 | Expanded | MUSIC | 432 x 176 | click the island | cover, title, artist, current lyric, seek, prev / play / next, lyric toggle, mascot |
 | Expanded | LYRICS | 576 x 176 | click the lyric toggle | two columns: cover/title/seek/controls left, divider, scrolling lyrics right |
 | Menu | MENU | 316 x 198-232 | right-click the island, or the tray icon | Music / Lyrics / Lyrics sync / Output: `<device>` / Launch at startup / Hide when stopped / Hide when fullscreen / Media hotkeys / Settings / Collapse / Exit |
-| Settings | SETTINGS | 316 x 264-370 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, a lyrics-source picker, a monitor stepper, Back |
-| Volume | VOLUME | 236 x 44 | change the system volume | speaker icon, level bar, percentage; auto-dismisses after 1.6 s |
+| Settings | SETTINGS | 316 x 292-420 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, a visualizer style picker, a lyrics-source picker, a monitor stepper, Back |
+| Volume | VOLUME | 236 x 44 | scroll over the island or change the system volume | click the speaker to mute/unmute, click or drag the level track; auto-dismisses after 1.6 s |
+| Update | UPDATE | 300 x 72 | install an available release | release label, percentage and progress bar (indeterminate when the size is unknown) for the duration of the download |
 
-- The expanded panel collapses again ~1.5 s after the pointer leaves. The menu and the
-  Settings surface stay put while the pointer is over them.
+- The expanded panel collapses again ~1.5 s after the pointer leaves. The menu, the
+  Settings surface, the Volume surface and the Update surface stay put while in use.
 - The island is hidden while playback is not running, and fades out rather than
   disappearing instantly. It peeks for ~4.5 s on launch so you can see it exists.
 - Only the island body is clickable: the rest of the overlay surface is click-through, so
   it never swallows clicks meant for the desktop underneath.
 - The overlay window is 720 x 240 DIP, and it grows downward for surfaces taller than that:
-  the Settings body is 264 DIP, and 370 with the lyrics-source list open, so the monitor
+  the Settings body is 292 DIP, and 420 with the lyrics-source list open, so the monitor
   stepper and **Back** row stay inside the window instead of being clipped off the bottom.
   The grown area carries alpha 0, so it is still click-through.
+- Scrolling the mouse wheel over the island changes master volume by 4% per notch and peeks
+  the Volume surface.
+- Fullscreen hiding is per monitor: a fullscreen window on another display does not hide the
+  island on this one.
 - The menu switches are the settings themselves - click a row to toggle it in place. The
   sliders on the Settings surface are drag-to-set.
 - Launching the app while it is already running asks the existing island to show.

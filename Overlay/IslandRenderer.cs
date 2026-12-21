@@ -5,7 +5,7 @@ using FloatIsland.Services;
 
 namespace FloatIsland.Overlay;
 
-internal enum Surface { Collapsed, Music, Lyrics, Menu, Volume, Settings }
+internal enum Surface { Collapsed, Music, Lyrics, Menu, Volume, Settings, Update }
 internal enum IconKind { Prev, Next, Lyrics }
 
 internal sealed class IslandFrame
@@ -43,6 +43,11 @@ internal sealed class IslandFrame
     public float TintAmount;              // 0..1 how strongly the body follows the cover
     public float Volume;                  // 0..1 system volume
     public bool VolumeMuted;
+    public VisualizerStyle VisualizerStyle = VisualizerStyle.Bars;
+    /// <summary>Update download progress: 0..1 when the total size is known, -1 while
+    /// indeterminate. <see cref="UpdateLabel"/> names the release being fetched.</summary>
+    public float UpdateProgress = -1f;
+    public string UpdateLabel = "";
     public int DotsActive;                // 0 = MUSIC, 1 = LYRICS
     /// <summary>0----1 reveal used to stagger the lyric page in (rows, divider).</summary>
     public float LyricsReveal = 1f;
@@ -98,11 +103,12 @@ internal struct IslandMorph
 internal sealed class IslandLayout
 {
     public SKRect Collapse, Prev, Play, Next, LyricsToggle, SeekTrack;
+    public SKRect VolumeMute, VolumeTrack;
     public SKRect[] MenuRows = Array.Empty<SKRect>();
 
     // Settings surface: the two sliders expose a generous hit area (visual track is thin).
     public SKRect SettingsScale, SettingsOpacity, SettingsMonMinus, SettingsMonPlus, SettingsBack;
-    public SKRect SettingsLyricsSource;
+    public SKRect SettingsLyricsSource, SettingsVisualizer;
     public SKRect[] SettingsLyricsOptions = Array.Empty<SKRect>();
     public bool SettingsLyricsExpanded;
     public SKRect[] SettingsSwatches = Array.Empty<SKRect>();
@@ -186,6 +192,7 @@ internal sealed class IslandRenderer : IDisposable
             case Surface.Menu: DrawMenu(c, w, s, f, hit); break;
             case Surface.Volume: DrawVolume(c, w, s, f, hit); break;
             case Surface.Settings: DrawSettings(c, w, s, f, hit); break;
+            case Surface.Update: DrawUpdate(c, w, s, f, hit); break;
             default: DrawCollapsed(c, w, s, f, hit); break;
         }
         c.Restore();
@@ -224,7 +231,8 @@ internal sealed class IslandRenderer : IDisposable
         c.Restore();
 
         if (f.Playing && f.Bars != null)
-            DrawBars(c, xr - 24 * s, ph / 2f, 13 * s, 13 * s, f.Bars, f.AudioActive, f.Beat, s,
+            DrawVisualizer(f.VisualizerStyle, c, xr - 24 * s, ph / 2f, 13 * s, 13 * s, f.Bars, f.AudioActive,
+                f.Beat, f.CatPhase, s,
                 f.TintAmount > 0.05f ? Mix(White, AccentOf(f), 0.35f).WithAlpha(230) : new SKColor(255, 255, 255, 225));
 
         // hairline playback progress tucked into the bottom edge with a subtle glowing tip
@@ -297,7 +305,8 @@ internal sealed class IslandRenderer : IDisposable
         if (!lyricsPage)
         {
             if (f.Bars != null)
-                DrawBars(c, right - 56 * s, ctop + 26 * s, 15 * s, 16 * s, f.Bars, f.AudioActive, f.Beat, s,
+                DrawVisualizer(f.VisualizerStyle, c, right - 56 * s, ctop + 26 * s, 15 * s, 16 * s, f.Bars,
+                    f.AudioActive, f.Beat, f.CatPhase, s,
                     f.TintAmount > 0.05f ? Mix(White, AccentOf(f), 0.35f).WithAlpha(220) : new SKColor(255, 255, 255, 200));
             DrawCat(c, right - 28 * s, ctop + 24 * s, 26 * s, f.CatPhase);
         }
@@ -589,6 +598,7 @@ internal sealed class IslandRenderer : IDisposable
         float cy = H / 2f;
 
         float ix = xl + 26 * s;
+        hit.VolumeMute = new SKRect(ix - 16 * s, 0, ix + 14 * s, H);
         using (var badge = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x12) })
             c.DrawCircle(ix, cy, 14 * s, badge);
 
@@ -615,11 +625,75 @@ internal sealed class IslandRenderer : IDisposable
         }
 
         float bx0 = ix + 26 * s, bx1 = xr - 62 * s;
+        hit.VolumeTrack = new SKRect(bx0, 0, bx1, H);
         Progress(c, bx0, cy, bx1 - bx0, s, Math.Clamp(f.Volume, 0, 1), AccentOf(f), f.TintAmount > 0.05f ? f.TintAmount : 0.6f);
 
         var pct = P(_semi, 12 * s, White);
         string label = f.VolumeMuted ? "Mute" : $"{Math.Round(f.Volume * 100)}%";
         c.DrawText(label, bx1 + 14 * s, Baseline(pct, cy), pct);
+    }
+
+    // ---- UPDATE (300x72)
+    private void DrawUpdate(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
+    {
+        float bodyW = 300 * s, H = 72 * s;
+        float cx = w / 2f, xl = cx - bodyW / 2f, xr = cx + bodyW / 2f;
+        hit.Collapse = new SKRect(xl, 0, xr, H);
+
+        float pad = 16 * s;
+        var accent = AccentOf(f);
+        float iconX = xl + pad + 14 * s, iconY = 25 * s;
+
+        using (var badge = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x14) })
+            c.DrawCircle(iconX, iconY, 14 * s, badge);
+        using (var ink = new SKPaint
+        {
+            IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.7f * s,
+            StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round, Color = White
+        })
+        {
+            c.DrawLine(iconX, iconY - 8 * s, iconX, iconY + 3.5f * s, ink);
+            c.DrawLine(iconX - 4.5f * s, iconY - 0.5f * s, iconX, iconY + 4 * s, ink);
+            c.DrawLine(iconX + 4.5f * s, iconY - 0.5f * s, iconX, iconY + 4 * s, ink);
+            c.DrawLine(iconX - 6.5f * s, iconY + 8.5f * s, iconX + 6.5f * s, iconY + 8.5f * s, ink);
+        }
+
+        var label = P(_semi, 12.5f * s, White);
+        string title = string.IsNullOrWhiteSpace(f.UpdateLabel) ? "Downloading update\u2026" : f.UpdateLabel;
+        bool determinate = f.UpdateProgress >= 0f;
+        var pct = P(_semi, 12.5f * s, new SKColor(255, 255, 255, 210));
+        string pctText = determinate ? $"{(int)Math.Round(Math.Clamp(f.UpdateProgress, 0f, 1f) * 100)}%" : "";
+        float pctW = determinate ? pct.MeasureText(pctText) : 0f;
+        float textX = iconX + 24 * s;
+        float textMax = Math.Max(0f, xr - pad - (determinate ? pctW + 10 * s : 0f) - textX);
+        c.DrawText(Clip(title, label, textMax), textX, Baseline(label, iconY), label);
+        if (determinate)
+            c.DrawText(pctText, xr - pad - pctW, Baseline(pct, iconY), pct);
+
+        float trackX = xl + pad, trackW = bodyW - 2 * pad, trackY = 51 * s;
+        if (determinate)
+        {
+            Progress(c, trackX, trackY, trackW, s, Math.Clamp(f.UpdateProgress, 0f, 1f), accent, 0.85f);
+        }
+        else
+        {
+            float barH = 4.4f * s;
+            using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x26) })
+                c.DrawRoundRect(new SKRect(trackX, trackY - barH / 2f, trackX + trackW, trackY + barH / 2f), barH / 2f, barH / 2f, bg);
+            float runnerW = trackW * 0.26f;
+            float phase = (f.CatPhase * 0.55f) % 1f;
+            if (phase < 0f) phase += 1f;
+            float rx = trackX + (trackW - runnerW) * phase;
+            using var fill = new SKPaint
+            {
+                IsAntialias = true,
+                Shader = SKShader.CreateLinearGradient(
+                    new SKPoint(rx, 0), new SKPoint(rx + runnerW, 0),
+                    new[] { accent.WithAlpha(110), accent.WithAlpha(240), accent.WithAlpha(110) },
+                    new[] { 0f, 0.5f, 1f }, SKShaderTileMode.Clamp)
+            };
+            c.DrawRoundRect(new SKRect(rx, trackY - barH / 2f, rx + runnerW, trackY + barH / 2f), barH / 2f, barH / 2f, fill);
+        }
     }
 
     /// <summary>How far the monitor stepper and the Back row drop when the 5-row lyric-source list
@@ -629,11 +703,11 @@ internal sealed class IslandRenderer : IDisposable
     internal const float SettingsSourceListShift = 128f;
 
     /// <summary>Settings body height (in DIP): title + version pill, two slider rows, the accent
-    /// strip, the lyrics row, the monitor stepper, and Back. The closed body is 264; opening the
-    /// source list pushes everything below the lyrics row down by
+    /// strip, the visualizer row, the lyrics row, the monitor stepper, and Back. The closed body
+    /// is 292; opening the source list pushes everything below the lyrics row down by
     /// <see cref="SettingsSourceListShift"/>, so the body has to grow with it.</summary>
     public static float SettingsHeightPx(bool lyricsSourceExpanded = false)
-        => 264f + (lyricsSourceExpanded ? SettingsSourceListShift : 0f);
+        => 292f + (lyricsSourceExpanded ? SettingsSourceListShift : 0f);
 
     // ---- SETTINGS (316 x SettingsHeightPx)
     private void DrawSettings(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
@@ -701,8 +775,20 @@ internal sealed class IslandRenderer : IDisposable
                     c.DrawCircle(scx, scy, sw / 2f + 2.5f * s, sel);
         }
 
+        // visualizer style selector (cycles Bars -> Dots -> Pulse on click)
+        float visualizerY = sy + 30 * s;
+        c.DrawText("Visualizer", ix0, Baseline(label, visualizerY + 9 * s), label);
+        var styleValue = P(_med, 11 * s, new SKColor(255, 255, 255, 235));
+        string styleText = VisualizerStyleLabel(f.VisualizerStyle);
+        float styleWidth = 110 * s;
+        var styleRect = new SKRect(ix1 - styleWidth, visualizerY - 2 * s, ix1, visualizerY + 20 * s);
+        hit.SettingsVisualizer = styleRect;
+        using (var styleBg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x12) })
+            c.DrawRoundRect(styleRect, 6 * s, 6 * s, styleBg);
+        c.DrawText(styleText, styleRect.Left + 8 * s, Baseline(styleValue, styleRect.MidY), styleValue);
+
         // lyrics source selector
-        float sourceY = sy + 30 * s;
+        float sourceY = visualizerY + 28 * s;
         c.DrawText("Lyrics", ix0, Baseline(label, sourceY + 8 * s), label);
         var sourceValue = P(_med, 11 * s, Faint);
         string sourceText = LyricsSourceLabel(f.LyricsSource);
@@ -826,6 +912,13 @@ internal sealed class IslandRenderer : IDisposable
     internal static readonly LyricsSource[] LyricsSourceOrder =
     {
         LyricsSource.Auto, LyricsSource.Local, LyricsSource.Spicy, LyricsSource.Ttml, LyricsSource.Lrclib, LyricsSource.None,
+    };
+
+    internal static string VisualizerStyleLabel(VisualizerStyle style) => style switch
+    {
+        VisualizerStyle.Dots => "Dots",
+        VisualizerStyle.Pulse => "Pulse",
+        _ => "Bars",
     };
 
     internal static string LyricsSourceLabel(LyricsSource source) => source switch
@@ -1693,6 +1786,57 @@ private SKPaint P(SKTypeface tf, float size, SKColor color)
             _glowCache[key] = p;
         }
         c.DrawCircle(cx, cy, r, p);
+    }
+
+    private static void DrawVisualizer(VisualizerStyle style, SKCanvas c, float cx, float cy, float w, float h,
+        float[] bars, bool active, float beat, float phase, float s, SKColor color)
+    {
+        switch (style)
+        {
+            case VisualizerStyle.Dots:
+            {
+                const int n = 4;
+                if (bars.Length == 0) return;
+                float d = 2.6f * s;
+                float stepX = (w - d) / (n - 1);
+                float x0 = cx - w / 2f + d / 2f;
+                float boost = 1f + Math.Clamp(beat, 0f, 1f) * 0.18f;
+                using var p = new SKPaint { IsAntialias = true, Color = color };
+                for (int i = 0; i < n; i++)
+                {
+                    int idx = (int)((long)i * bars.Length / n);
+                    float v = active ? Math.Min(1f, Math.Max(0.06f, bars[idx]) * boost) : 0.16f + (i % 2 == 0 ? 0.04f : 0f);
+                    float hop = 0.5f - 0.5f * (float)Math.Cos(phase * 2.6 + i * 0.95);
+                    float y = cy + (v * 0.5f - 0.15f) * h * 0.5f + (hop - 0.5f) * h * 0.22f * v;
+                    float r = d / 2f * (0.75f + 0.25f * v);
+                    c.DrawCircle(x0 + i * stepX, y, r, p);
+                }
+                break;
+            }
+            case VisualizerStyle.Pulse:
+            {
+                float level = 0.16f;
+                if (active && bars.Length > 0)
+                {
+                    float sum = 0f;
+                    for (int i = 0; i < bars.Length; i++) sum += bars[i];
+                    level = Math.Min(1f, Math.Max(0.06f, sum / bars.Length + Math.Clamp(beat, 0f, 1f) * 0.12f));
+                }
+                float maxR = Math.Min(w, h) / 2f;
+                float r = maxR * (0.42f + 0.42f * level);
+                using var ring = new SKPaint
+                {
+                    IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 1.7f * s, Color = color
+                };
+                c.DrawCircle(cx, cy, r, ring);
+                using var core = new SKPaint { IsAntialias = true, Color = color };
+                c.DrawCircle(cx, cy, maxR * (0.18f + 0.16f * level), core);
+                break;
+            }
+            default:
+                DrawBars(c, cx, cy, w, h, bars, active, beat, s, color);
+                break;
+        }
     }
 
     private static void DrawBars(SKCanvas c, float cx, float cy, float w, float h,

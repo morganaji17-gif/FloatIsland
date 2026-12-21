@@ -137,6 +137,43 @@ internal static class AudioOutput
         }
     }
 
+    /// <summary>Sets the master volume scalar (0..1). Raising above zero unmutes so a drag
+    /// from a muted slider actually produces sound; volume changes fire <see cref="VolumeChanged"/>
+    /// synchronously so the frame thread can repaint without waiting for COM's callback.</summary>
+    public static void SetVolume(float scalar)
+    {
+        if (_volume == null) return;
+        try
+        {
+            float v = Math.Clamp(scalar, 0f, 1f);
+            var ctx = Guid.Empty;
+            _volume.SetMasterVolumeLevelScalar(v, ref ctx);
+            Volume = v;
+            if (v > 0.001f && Muted)
+            {
+                _volume.SetMute(false, ref ctx);
+                Muted = false;
+            }
+            VolumeChanged?.Invoke(Volume, Muted);
+        }
+        catch (Exception ex) { Log.Warn("AudioOutput set volume: " + ex.Message); }
+    }
+
+    public static void SetMuted(bool muted)
+    {
+        if (_volume == null) return;
+        try
+        {
+            var ctx = Guid.Empty;
+            _volume.SetMute(muted, ref ctx);
+            Muted = muted;
+            VolumeChanged?.Invoke(Volume, Muted);
+        }
+        catch (Exception ex) { Log.Warn("AudioOutput set mute: " + ex.Message); }
+    }
+
+    public static void ToggleMute() => SetMuted(!Muted);
+
     /// <summary>Active render device friendly names.</summary>
     public static List<string> ActiveDevices()
     {

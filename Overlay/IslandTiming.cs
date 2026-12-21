@@ -1,3 +1,5 @@
+using FloatIsland.Models;
+
 namespace FloatIsland.Overlay;
 
 /// <summary>
@@ -46,4 +48,29 @@ internal static class IslandTiming
         double raw = min + Math.Clamp(fraction, 0.0, 1.0) * (max - min);
         return Math.Round(Math.Round(raw / step) * step, 6);
     }
+
+    /// <summary>Volume step per wheel notch (120 = one notch). Four percent per notch.</summary>
+    public const float VolumeStep = 0.04f;
+
+    /// <summary>New master volume scalar after a wheel event: each full notch moves 4%,
+    /// clamped to 0..1; partial/high-resolution deltas scale proportionally.</summary>
+    public static float WheelVolume(float current, int delta) =>
+        Math.Clamp(current + delta / 120f * VolumeStep, 0f, 1f);
+
+    /// <summary>Fast 8 ms cadence while animating/playing/interacting; slow 50 ms idle cadence
+    /// when the island is paused, settled and untouched so the timer stops burning CPU.</summary>
+    public const int FastFrameMs = 8;
+    public const int IdleFrameMs = 50;
+
+    public static int FrameIntervalMs(bool playing, bool settled, bool interacting) =>
+        (playing || !settled || interacting) ? FastFrameMs : IdleFrameMs;
+
+    /// <summary>Cycles the visualizer style (Bars → Dots → Pulse → Bars).</summary>
+    public static VisualizerStyle NextVisualizerStyle(VisualizerStyle style) =>
+        style switch
+        {
+            VisualizerStyle.Bars => VisualizerStyle.Dots,
+            VisualizerStyle.Dots => VisualizerStyle.Pulse,
+            _ => VisualizerStyle.Bars,
+        };
 }

@@ -24,6 +24,10 @@ public sealed class AppSettings
     [JsonPropertyName("visualizerEnabled")]
     public bool VisualizerEnabled { get; set; } = true;
 
+    /// <summary>Visualizer rendering style: equaliser Bars, Dots, or a Pulse ring.</summary>
+    [JsonPropertyName("visualizerStyle")]
+    public VisualizerStyle VisualizerStyle { get; set; } = VisualizerStyle.Bars;
+
     [JsonPropertyName("lyricsSource")]
     public LyricsSource LyricsSource { get; set; } = LyricsSource.Auto;
 
@@ -60,9 +64,17 @@ public sealed class AppSettings
     /// <summary>Monitor to sit on: -1 follows the pointer, otherwise a 0-based monitor index.</summary>
     [JsonPropertyName("monitorIndex")]
     public int MonitorIndex { get; set; } = -1;
+
+    /// <summary>Release version the user chose to skip in the update prompt (e.g. "2.2.22"),
+    /// or empty. Auto-checks stay silent for this version and anything older; a manual check
+    /// clears it.</summary>
+    [JsonPropertyName("skippedUpdateVersion")]
+    public string SkippedUpdateVersion { get; set; } = string.Empty;
 }
 
 public enum AccentMode { Album = 0, Green = 1, Blue = 2, Pink = 3, Amber = 4, Mono = 5 }
+
+public enum VisualizerStyle { Bars = 0, Dots = 1, Pulse = 2 }
 
 /// <summary>Where lyrics come from. Values are persisted as numbers, so new sources are appended
 /// rather than inserted - renumbering would turn a saved "Off" into something else.

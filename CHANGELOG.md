@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.22
+
+- **Scroll wheel + interactive Volume surface.** Scrolling over the island changes master volume by 4% per notch and peeks the Volume surface; the surface itself is now interactive - click the speaker badge to mute/unmute, click or drag the track to set volume, and the auto-dismiss timer resets on every change.
+- **Per-monitor fullscreen hide.** The fullscreen check now compares the foreground window's monitor with the island's own, so a fullscreen game or video on another display no longer hides the island.
+- **Idle render optimisation.** When paused, fully settled and untouched, the frame timer drops from 8 ms to 50 ms instead of repainting an identical frame 120 times a second; playing, interacting or any running spring returns to 8 ms.
+- **Update download progress + Skip this version.** The updater shows an in-island download surface with the release label, percentage and a determinate (or indeterminate) progress bar, mirrored in the tray tooltip. The tray menu gains a **Skip** row that remembers the offered version so background checks stay quiet until a newer release appears or **Check for updates** is chosen.
+- **Visualizer styles.** A new **Visualizer** row in Settings cycles Bars → Dots → Pulse; the selected style drives both the collapsed pill and the player surface.
+- **Click-through fix.** The overlay polls the cursor each frame and toggles `WS_EX_TRANSPARENT` only while the pointer is outside the island body, so clicks reach the desktop outside the body and the island stays clickable over its own controls.
+
 ## 2.2.21
 
 - **Instant track skips while lyrics are loading.** The refresh gate no longer waits on a lyric provider: metadata publishes first, then the lyric fetch runs fire-and-forget with a per-track cancellation token, so skipping during a slow or offline lookup updates the island immediately and the stale response can never land on the new track.

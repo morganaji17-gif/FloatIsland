@@ -171,10 +171,34 @@ public sealed class UpdateService
         }
     }
 
+    /// <summary>Download progress as a whole percentage: -1 when the total is unknown,
+    /// 0..100 otherwise, clamped to 100 once received reaches total.</summary>
+    internal static int PercentOf(long received, long total)
+    {
+        if (total <= 0) return -1;
+        if (received <= 0) return 0;
+        if (received >= total) return 100;
+        return (int)Math.Clamp(received * 100 / total, 0, 99);
+    }
+
+    /// <summary>True when a release should stay quiet because the user skipped it:
+    /// a usable <paramref name="skipped"/> version (leading v/V stripped, malformed ignored)
+    /// at or above the offered release.</summary>
+    internal static bool IsVersionSkipped(Version offered, string? skipped)
+    {
+        if (string.IsNullOrWhiteSpace(skipped)) return false;
+        string text = skipped.Trim().TrimStart('v', 'V');
+        if (!Version.TryParse(text, out var skip) || skip == null) return false;
+        int cmp = offered.CompareTo(skip);
+        return cmp <= 0;
+    }
+
     /// <summary>Downloads the setup asset and starts it against <paramref name="targetDir"/>.
+    /// <paramref name="progress"/> receives (bytesReceived, totalBytes; -1 when unknown).
     /// The caller must close the app; the installer deletes and replaces the files this process
     /// is holding open, then relaunches from the same folder.</summary>
-    public async Task<bool> DownloadAndRunInstallerAsync(UpdateInfo info, string targetDir, CancellationToken ct = default)
+    public async Task<bool> DownloadAndRunInstallerAsync(UpdateInfo info, string targetDir,
+        Action<long, long>? progress = null, CancellationToken ct = default)
     {
         if (string.IsNullOrEmpty(info.SetupUrl)) return false;
         try
@@ -186,9 +210,19 @@ public sealed class UpdateService
             using (var resp = await Http.GetAsync(info.SetupUrl, HttpCompletionOption.ResponseHeadersRead, ct))
             {
                 resp.EnsureSuccessStatusCode();
+                long total = resp.Content.Headers.ContentLength ?? -1;
                 await using var src = await resp.Content.ReadAsStreamAsync(ct);
                 await using var dst = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None);
-                await src.CopyToAsync(dst, ct);
+                var buffer = new byte[81920];
+                long received = 0;
+                int n;
+                while ((n = await src.ReadAsync(buffer, ct)) > 0)
+                {
+                    await dst.WriteAsync(buffer.AsMemory(0, n), ct);
+                    received += n;
+                    progress?.Invoke(received, total);
+                }
+                progress?.Invoke(received, total <= 0 ? received : total);
             }
 
             Log.Info($"[update] installer downloaded: {file}");

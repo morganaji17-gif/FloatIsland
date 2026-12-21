@@ -34,6 +34,9 @@ internal sealed class OverlayWindow : IDisposable
     public Action? OnRightClick;
     public Action<int, int>? OnMouseMove;
     public Action? OnMouseLeave;
+    /// <summary>Vertical wheel over the interactive body; receives the signed wheel delta
+    /// (multiples of 120 per notch). Raised only when the pointer hit-tests onto the body.</summary>
+    public Action<int>? OnWheel;
     /// <summary>Raised when a second launch (or another process) asks this island to show.</summary>
     public Action? OnShowRequested;
 
@@ -58,29 +61,43 @@ internal sealed class OverlayWindow : IDisposable
     }
 
     /// <summary>True when the foreground window covers its whole monitor (a game or a
-    /// fullscreen video), i.e. the island should get out of the way.</summary>
+    /// fullscreen video), i.e. the island should get out of the way. Only hides the island when
+    /// the foreground window is on the SAME monitor the island sits on: a fullscreen game on a
+    /// second display must not hide an island parked on the primary one.</summary>
     public static bool ForegroundIsFullscreen(IntPtr self)
     {
         var fg = GetForegroundWindow();
         if (fg == IntPtr.Zero || fg == self || fg == GetShellWindow() || fg == GetDesktopWindow()) return false;
         if (!GetWindowRect(fg, out var r)) return false;
 
-        var mon = MonitorFromWindow(fg, 2 /*MONITOR_DEFAULTTONEAREST*/);
-        if (mon == IntPtr.Zero) return false;
+        var fgMon = MonitorFromWindow(fg, 2 /*MONITOR_DEFAULTTONEAREST*/);
+        if (fgMon == IntPtr.Zero) return false;
+        var selfMon = self == IntPtr.Zero ? IntPtr.Zero : MonitorFromWindow(self, 2 /*MONITOR_DEFAULTTONEAREST*/);
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-        if (!GetMonitorInfo(mon, ref mi)) return false;
-
+        if (!GetMonitorInfo(fgMon, ref mi)) return false;
         var m = mi.rcMonitor;
-        const int tol = 2;
-        return r.Left <= m.Left + tol && r.Top <= m.Top + tol
-            && r.Right >= m.Right - tol && r.Bottom >= m.Bottom - tol;
+        bool covers = CoversMonitor(r.Left, r.Top, r.Right, r.Bottom, m.Left, m.Top, m.Right, m.Bottom);
+        return ShouldHideForForeground(fgMon, selfMon, covers);
     }
+
+    /// <summary>Pure monitor-identity gate: the foreground app only counts as a fullscreen
+    /// obstruction when it sits on the island's own monitor.</summary>
+    internal static bool ShouldHideForForeground(IntPtr fgMonitor, IntPtr selfMonitor, bool coversMonitor) =>
+        fgMonitor != IntPtr.Zero && selfMonitor != IntPtr.Zero && fgMonitor == selfMonitor && coversMonitor;
+
+    /// <summary>Pure bounds check: does the foreground rect cover the monitor rect (within the
+    /// 2px slack Windows leaves around a borderless fullscreen window)?</summary>
+    internal static bool CoversMonitor(int left, int top, int right, int bottom,
+        int monLeft, int monTop, int monRight, int monBottom, int tolerance = 2) =>
+        left <= monLeft + tolerance && top <= monTop + tolerance
+        && right >= monRight - tolerance && bottom >= monBottom - tolerance;
 
     private IntPtr _memDc, _dib, _oldBmp;
     private bool _disposed;
 
     private const uint WS_POPUP = 0x80000000;
     private const uint WS_EX_LAYERED = 0x00080000;
+    private const uint WS_EX_TRANSPARENT = 0x00000020;
     private const uint WS_EX_TOOLWINDOW = 0x00000080;
     private const uint WS_EX_NOACTIVATE = 0x08000000;
     private const uint WS_EX_TOPMOST = 0x00000008;
@@ -88,11 +105,14 @@ internal sealed class OverlayWindow : IDisposable
     private const uint ULW_ALPHA = 0x02;
     private const uint WM_TIMER = 0x0113, WM_DESTROY = 0x0002, WM_DISPLAYCHANGE = 0x007E, WM_NCHITTEST = 0x0084, WM_HOTKEY = 0x0312;
     private const uint WM_LBUTTONDOWN = 0x0201, WM_RBUTTONUP = 0x0205, WM_MOUSEMOVE = 0x0200, WM_MOUSELEAVE = 0x02A3, WM_SETCURSOR = 0x0020, WM_LBUTTONUP = 0x0202;
+    private const uint WM_MOUSEWHEEL = 0x020A;
     private const uint WM_KEYDOWN = 0x0100, WM_SYSKEYDOWN = 0x0104, WM_GETDLGCODE = 0x0087;
     private const int SW_SHOWNOACTIVATE = 4;
+    private const int GWL_EXSTYLE = -20;
 
     private bool _trackingLeave;
     private bool _dragging;
+    private bool _clickThrough;
 
     /// <summary>0 = arrow, 1 = hand. Set by the host from the current hover state.</summary>
     public int CursorKind;
@@ -111,6 +131,52 @@ internal sealed class OverlayWindow : IDisposable
     public void Hide() => ShowWindow(Handle, 0);
     public void Show2() => ShowWindow(Handle, SW_SHOWNOACTIVATE);
     public bool IsVisible => Handle != IntPtr.Zero && IsWindowVisible(Handle);
+
+    /// <summary>Polls the pointer and keeps the window click-through everywhere except the
+    /// interactive body. A layered window hit-tests by its alpha channel, so the drop shadow
+    /// and glow halo (alpha &gt; 0) swallowed clicks aimed at whatever was underneath;
+    /// WM_NCHITTEST/HTTRANSPARENT only forwards to windows in the same thread, so it never
+    /// helped a cross-process click. WS_EX_TRANSPARENT does. Returns the pointer in client
+    /// pixels plus whether it is over the body, so hover can follow the pointer even while the
+    /// window itself is not receiving mouse messages.</summary>
+    public (int X, int Y, bool Inside) PollPointer()
+    {
+        if (Handle == IntPtr.Zero) return (0, 0, false);
+        GetCursorPos(out var p);
+        GetWindowRect(Handle, out var r);
+        var (x, y, inWindow) = ClientPoint(p.X, p.Y, r.Left, r.Top, Width, Height);
+        bool inside = inWindow && (HitTest?.Invoke(x, y) ?? false);
+        SetClickThrough(WantsClickThrough(_dragging, inside));
+        return (x, y, inside);
+    }
+
+    /// <summary>Pure client-space pointer math, split from the P/Invoke so the bounds check
+    /// can be asserted without a real cursor.</summary>
+    internal static (int X, int Y, bool InWindow) ClientPoint(
+        int cursorX, int cursorY, int left, int top, int width, int height)
+    {
+        int x = cursorX - left, y = cursorY - top;
+        return (x, y, x >= 0 && y >= 0 && x < width && y < height);
+    }
+
+    /// <summary>Click-through only when the pointer is off the body; an in-flight drag keeps
+    /// the window interactive even if the pointer slips outside it.</summary>
+    internal static bool WantsClickThrough(bool dragging, bool insideBody) => !dragging && !insideBody;
+
+    /// <summary>Signed high word of a WM_MOUSEWHEEL wParam (120 per notch, negative = down).</summary>
+    internal static int WheelDelta(long wParam) => (short)((wParam >> 16) & 0xFFFF);
+
+    private void SetClickThrough(bool on)
+    {
+        if (Handle == IntPtr.Zero || on == _clickThrough) return;
+        long ex = GetWindowLongPtr(Handle, GWL_EXSTYLE).ToInt64();
+        long next = on ? (ex | WS_EX_TRANSPARENT) : (ex & ~(long)WS_EX_TRANSPARENT);
+        if (next != ex) SetWindowLongPtr(Handle, GWL_EXSTYLE, new IntPtr(next));
+        _clickThrough = on;
+        // The window stops receiving mouse messages while transparent; clear the leave-tracking
+        // latch so re-entering the body re-registers WM_MOUSELEAVE.
+        if (on) _trackingLeave = false;
+    }
 
     /// <summary>Posts WM_CLOSE, used by the live demo/self-check to end its own message loop.</summary>
     public void PostClose()
@@ -533,6 +599,18 @@ internal sealed class OverlayWindow : IDisposable
                     self._trackingLeave = false;
                     self.OnMouseLeave?.Invoke();
                     return IntPtr.Zero;
+                case WM_MOUSEWHEEL:
+                {
+                    // wParam high word = signed delta; lParam = SCREEN coordinates, unlike the
+                    // other mouse messages, so shift into client space before hit-testing.
+                    int delta = WheelDelta(wParam.ToInt64());
+                    long lp = lParam.ToInt64();
+                    int sx = (short)(lp & 0xFFFF), sy = (short)((lp >> 16) & 0xFFFF);
+                    GetWindowRect(hWnd, out var wr);
+                    bool hit = self.HitTest?.Invoke(sx - wr.Left, sy - wr.Top) ?? false;
+                    if (hit && delta != 0) self.OnWheel?.Invoke(delta);
+                    return IntPtr.Zero;
+                }
                 case WM_SETCURSOR:
                     SetCursor(LoadCursor(IntPtr.Zero, self.CursorKind == 1 ? 32649u : 32512u)); // IDC_HAND : IDC_ARROW
                     return new IntPtr(1);                                                        // TRUE ---- handled
@@ -671,6 +749,10 @@ internal sealed class OverlayWindow : IDisposable
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO mi);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
+    private static extern IntPtr SetWindowLongPtr(IntPtr hwnd, int index, IntPtr value);
     [DllImport("user32.dll", SetLastError = true)] private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
 
     [StructLayout(LayoutKind.Sequential)]

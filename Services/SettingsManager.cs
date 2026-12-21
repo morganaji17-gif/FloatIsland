@@ -80,7 +80,9 @@ public sealed class SettingsManager
         settings.VerticalOffset = Math.Clamp(settings.VerticalOffset, 0, 200);
         if (!Enum.IsDefined(settings.Accent)) settings.Accent = AccentMode.Album;
         if (!Enum.IsDefined(settings.LyricsSource)) settings.LyricsSource = LyricsSource.Auto;
+        if (!Enum.IsDefined(settings.VisualizerStyle)) settings.VisualizerStyle = VisualizerStyle.Bars;
         settings.LyricsFolder = settings.LyricsFolder?.Trim() ?? string.Empty;
+        settings.SkippedUpdateVersion = settings.SkippedUpdateVersion?.Trim() ?? string.Empty;
         NormalizeTrackOffsets(settings);
     }
 
