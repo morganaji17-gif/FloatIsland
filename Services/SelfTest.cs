@@ -247,7 +247,7 @@ internal static class SelfTest
         Eq(IslandRenderer.LyricsSourceOrder.Length, 6, "lyrics source picker: six entries");
         Eq(IslandRenderer.LyricsSourceOrder[2], LyricsSource.Spicy, "lyrics source picker: Spicy option order");
         Eq(IslandRenderer.SettingsSourceListShift, 128f, "settings: six source rows fit without overlap");
-        Eq(IslandRenderer.SettingsHeightPx(false), 292f, "settings: closed body includes the visualizer row");
+        Eq(IslandRenderer.SettingsHeightPx(false), 404f, "settings: closed body includes language/source/position/hotkeys/visualizer rows");
         Eq(IslandRenderer.SettingsHeightPx(true),
            IslandRenderer.SettingsHeightPx() + IslandRenderer.SettingsSourceListShift,
            "settings: the open source list grows the body by the rows it pushes down");
@@ -774,6 +774,196 @@ internal static class SelfTest
         Check(TrackInfo.IsSpotifyApp("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "spotify: package AUMID");
         Check(!TrackInfo.IsSpotifyApp("chrome.exe"), "spotify: reject chrome");
         Check(!TrackInfo.IsSpotifyApp(null), "spotify: reject null");
+
+        // ---- v2.2.23 settings, localization, anchor, hotkeys ---------------
+        var v23 = new AppSettings
+        {
+            UiLanguage = (UiLanguage)99,
+            MediaSource = (MediaSource)99,
+            HotkeyModifier = (HotkeyModifier)99,
+            IslandAnchor = (IslandAnchor)99,
+            HorizontalOffset = 9999,
+        };
+        SettingsManager.NormalizeForTest(v23);
+        Eq(v23.UiLanguage, UiLanguage.System, "settings: invalid language defaults to System");
+        Eq(v23.MediaSource, MediaSource.Spotify, "settings: invalid player source defaults to Spotify");
+        Eq(v23.HotkeyModifier, HotkeyModifier.CtrlAlt, "settings: invalid hotkey modifier defaults to Ctrl+Alt");
+        Eq(v23.IslandAnchor, IslandAnchor.Center, "settings: invalid anchor defaults to Center");
+        Eq(v23.HorizontalOffset, 400, "settings: horizontal offset clamps high");
+        var v23neg = new AppSettings { HorizontalOffset = -9999 };
+        SettingsManager.NormalizeForTest(v23neg);
+        Eq(v23neg.HorizontalOffset, -400, "settings: horizontal offset clamps low");
+
+        Eq(SettingsManager.NudgeHorizontalOffset(0, 1), 20, "offset: + chip moves 20 DIP");
+        Eq(SettingsManager.NudgeHorizontalOffset(0, -1), -20, "offset: - chip moves -20 DIP");
+        Eq(SettingsManager.NudgeHorizontalOffset(390, 1), 400, "offset: + chip clamps at +400 DIP");
+        Eq(SettingsManager.NudgeHorizontalOffset(-390, -1), -400, "offset: - chip clamps at -400 DIP");
+
+        Eq(Strings.Resolve(UiLanguage.System, "id"), UiLanguage.Indonesian,
+           "strings: System + id resolves Indonesian");
+        Eq(Strings.Resolve(UiLanguage.System, "en"), UiLanguage.English,
+           "strings: System + en resolves English");
+        Eq(Strings.Resolve(UiLanguage.English, "id"), UiLanguage.English,
+           "strings: explicit English ignores the OS language");
+        Eq(Strings.Resolve(UiLanguage.Indonesian, "en"), UiLanguage.Indonesian,
+           "strings: explicit Indonesian ignores the OS language");
+        Strings.Configure(UiLanguage.English);
+        Eq(Strings.Resolved, UiLanguage.English, "strings: Configure applies English");
+        Eq(Strings.T("Settings"), "Settings", "strings: English returns the canonical label");
+        Eq(Strings.T("Settings", "Pengaturan"), "Settings", "strings: two-literal picker follows English");
+        Strings.Configure(UiLanguage.Indonesian);
+        Eq(Strings.Resolved, UiLanguage.Indonesian, "strings: Configure applies Indonesian");
+        Check(Strings.IsIndonesian, "strings: IsIndonesian follows the resolved language");
+        Eq(Strings.T("Settings"), "Pengaturan", "strings: Indonesian translates a known label");
+        Eq(Strings.T("unknown-key"), "unknown-key", "strings: unknown key falls back to English");
+        Eq(Strings.T("Settings", "Pengaturan"), "Pengaturan", "strings: two-literal picker follows Indonesian");
+        Strings.Configure(UiLanguage.English);
+        Eq(Strings.T("Settings"), "Settings", "strings: English restored after the Indonesian pass");
+
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Center, 0), 600,
+           "anchor: centre sits in the middle of the work area");
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Left, 0), 0,
+           "anchor: left pins to the work-area left edge");
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Right, 0), 1200,
+           "anchor: right pins to the work-area right edge");
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Center, 40), 640,
+           "anchor: horizontal offset shifts right");
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Center, -9999), 0,
+           "anchor: offset clamps to the work-area left edge");
+        Eq(OverlayWindow.AnchorX(0, 1920, 720, IslandAnchor.Center, 9999), 1200,
+           "anchor: offset clamps to the work-area right edge");
+
+        uint modCtrlAlt = OverlayWindow.ModifiersFor(HotkeyModifier.CtrlAlt);
+        uint modCtrlShift = OverlayWindow.ModifiersFor(HotkeyModifier.CtrlShift);
+        Check((modCtrlAlt & 0x0002) != 0 && (modCtrlAlt & 0x0001) != 0,
+              "hotkeys: Ctrl+Alt carries MOD_CONTROL | MOD_ALT");
+        Check((modCtrlShift & 0x0002) != 0 && (modCtrlShift & 0x0004) != 0,
+              "hotkeys: Ctrl+Shift carries MOD_CONTROL | MOD_SHIFT");
+        Check(modCtrlAlt != modCtrlShift, "hotkeys: the two modifier pairs differ");
+
+        Eq(IslandTiming.WheelNudgeMs(0), 0, "timing wheel: zero delta yields no nudge");
+        Eq(IslandTiming.WheelNudgeMs(120), 100, "timing wheel: one notch later = +100 ms");
+        Eq(IslandTiming.WheelNudgeMs(-120), -100, "timing wheel: one notch earlier = -100 ms");
+        Eq(IslandTiming.WheelNudgeMs(240), 200, "timing wheel: two notches = +200 ms");
+        Eq(IslandTiming.WheelNudgeMs(-360), -300, "timing wheel: three notches earlier = -300 ms");
+        Eq(IslandTiming.NudgeOffset(4950, 100), 5000, "timing nudge: clamps at +5 s");
+        Eq(IslandTiming.NudgeOffset(-4950, -100), -5000, "timing nudge: clamps at -5 s");
+        Eq(IslandTiming.NudgeOffset(0, -100), -100, "timing nudge: negative step from zero");
+
+        Eq(IslandTiming.NextEnum(UiLanguage.System), UiLanguage.English,
+           "enum cycle: System -> English");
+        Eq(IslandTiming.NextEnum(UiLanguage.Indonesian), UiLanguage.System,
+           "enum cycle: Indonesian wraps to System");
+        Eq(IslandTiming.NextEnum(MediaSource.Spotify), MediaSource.AnyPlayer,
+           "enum cycle: Spotify -> Any player");
+        Eq(IslandTiming.NextEnum(MediaSource.AnyPlayer), MediaSource.Spotify,
+           "enum cycle: Any player wraps to Spotify");
+        Eq(IslandTiming.NextEnum(HotkeyModifier.CtrlAlt), HotkeyModifier.CtrlShift,
+           "enum cycle: Ctrl+Alt -> Ctrl+Shift");
+        Eq(IslandTiming.NextEnum(HotkeyModifier.CtrlShift), HotkeyModifier.CtrlAlt,
+           "enum cycle: Ctrl+Shift wraps to Ctrl+Alt");
+        Eq(IslandTiming.NextEnum(IslandAnchor.Center), IslandAnchor.Left,
+           "enum cycle: Center -> Left");
+        Eq(IslandTiming.NextEnum(IslandAnchor.Left), IslandAnchor.Right,
+           "enum cycle: Left -> Right");
+        Eq(IslandTiming.NextEnum(IslandAnchor.Right), IslandAnchor.Center,
+           "enum cycle: Right wraps to Center");
+
+        Eq(IslandRenderer.LanguageLabel(UiLanguage.System), "System", "settings: System language label");
+        Eq(IslandRenderer.LanguageLabel(UiLanguage.English), "English", "settings: English language label");
+        Eq(IslandRenderer.LanguageLabel(UiLanguage.Indonesian), "Indonesian", "settings: Indonesian language label");
+        Eq(IslandRenderer.MediaSourceLabel(MediaSource.Spotify), "Spotify only", "settings: Spotify-only label");
+        Eq(IslandRenderer.MediaSourceLabel(MediaSource.AnyPlayer), "Any player", "settings: any-player label");
+        Eq(IslandRenderer.AnchorLabel(IslandAnchor.Center), "Center", "settings: center anchor label");
+        Eq(IslandRenderer.AnchorLabel(IslandAnchor.Left), "Left", "settings: left anchor label");
+        Eq(IslandRenderer.AnchorLabel(IslandAnchor.Right), "Right", "settings: right anchor label");
+        Eq(IslandRenderer.HotkeyModifierLabel(HotkeyModifier.CtrlAlt), "Ctrl+Alt",
+           "settings: Ctrl+Alt modifier label");
+        Eq(IslandRenderer.HotkeyModifierLabel(HotkeyModifier.CtrlShift), "Ctrl+Shift",
+           "settings: Ctrl+Shift modifier label");
+
+        Eq(IslandRenderer.NoPlayerLabel(MediaSource.Spotify), "Spotify isn't running \u2014 Open",
+           "collapsed: no-player Spotify prompt");
+        Eq(IslandRenderer.NoPlayerLabel(MediaSource.AnyPlayer), "No media player \u2014 Retry",
+           "collapsed: no-player any-player prompt");
+        Eq(IslandRenderer.WaitingLabel(MediaSource.Spotify), "Waiting for Spotify\u2026",
+           "collapsed: waiting Spotify fallback");
+        Eq(IslandRenderer.WaitingLabel(MediaSource.AnyPlayer), "Waiting for a player\u2026",
+           "collapsed: waiting any-player fallback");
+        Eq(IslandRenderer.OffsetDipLabel(0), "0 dip", "settings: zero horizontal offset label");
+        Eq(IslandRenderer.OffsetDipLabel(20), "+20 dip", "settings: positive horizontal offset label");
+        Eq(IslandRenderer.OffsetDipLabel(-40), "\u221240 dip", "settings: negative horizontal offset label");
+        Eq(IslandRenderer.SyncOsdText(0), "0 ms", "sync OSD: zero offset text");
+        Eq(IslandRenderer.SyncOsdText(300), "+300 ms", "sync OSD: positive offset text");
+        Eq(IslandRenderer.SyncOsdText(-250), "\u2212250 ms", "sync OSD: negative offset text");
+
+        // ---- any-player session selection ----------------------------------
+        Eq(SMTCManager.SelectSessionIndex(Array.Empty<SMTCManager.SessionCandidate>(), MediaSource.Spotify), -1,
+           "smtc: empty session list yields none");
+        var sChrome = new[] { new SMTCManager.SessionCandidate("chrome.exe", false, true, false) };
+        Eq(SMTCManager.SelectSessionIndex(sChrome, MediaSource.Spotify), -1,
+           "smtc: Spotify mode rejects a non-Spotify session");
+        Eq(SMTCManager.SelectSessionIndex(sChrome, MediaSource.AnyPlayer), 0,
+           "smtc: any-player mode accepts any playing session");
+        var sSpot = new[]
+        {
+            new SMTCManager.SessionCandidate("chrome.exe", false, true, false),
+            new SMTCManager.SessionCandidate("Spotify.exe", true, false, false),
+        };
+        Eq(SMTCManager.SelectSessionIndex(sSpot, MediaSource.Spotify), 1,
+           "smtc: Spotify mode picks the Spotify session");
+        var sTie = new[]
+        {
+            new SMTCManager.SessionCandidate("chrome.exe", false, true, true),
+            new SMTCManager.SessionCandidate("Spotify.exe", true, true, false),
+        };
+        Eq(SMTCManager.SelectSessionIndex(sTie, MediaSource.AnyPlayer), 1,
+           "smtc: playing tie prefers Spotify");
+        var sPausedVsPlaying = new[]
+        {
+            new SMTCManager.SessionCandidate("chrome.exe", false, false, true),
+            new SMTCManager.SessionCandidate("vlc.exe", false, true, false),
+        };
+        Eq(SMTCManager.SelectSessionIndex(sPausedVsPlaying, MediaSource.AnyPlayer), 1,
+           "smtc: a paused current session loses to a playing one");
+        var sCurrent = new[]
+        {
+            new SMTCManager.SessionCandidate("vlc.exe", false, false, false),
+            new SMTCManager.SessionCandidate("chrome.exe", false, false, true),
+        };
+        Eq(SMTCManager.SelectSessionIndex(sCurrent, MediaSource.AnyPlayer), 1,
+           "smtc: nobody playing falls back to the current session");
+        var sIdle = new[]
+        {
+            new SMTCManager.SessionCandidate("vlc.exe", false, false, false),
+            new SMTCManager.SessionCandidate("Spotify.exe", true, false, false),
+        };
+        Eq(SMTCManager.SelectSessionIndex(sIdle, MediaSource.AnyPlayer), 1,
+           "smtc: idle sessions fall back to Spotify");
+
+        // ---- support diagnostics block -------------------------------------
+        Strings.Configure(UiLanguage.English);
+        var diagSettings = new AppSettings
+        {
+            UiLanguage = UiLanguage.English,
+            MediaSource = MediaSource.AnyPlayer,
+            HotkeyModifier = HotkeyModifier.CtrlShift,
+            IslandAnchor = IslandAnchor.Right,
+            HorizontalOffset = 40,
+            PeekOnStartup = false,
+        };
+        string report = SupportReport.Build("2.2.23", "Windows 11", diagSettings, true, false, null,
+            @"C:\logs\floatisland.log", @"C:\Program Files\FloatIsland");
+        Check(report.Contains("version: 2.2.23"), "support report: carries the version");
+        Check(report.Contains("player source: Any player"), "support report: names the player source");
+        Check(report.Contains("session active: True"), "support report: records session state");
+        Check(report.Contains("spotify process: not running"), "support report: records Spotify process state");
+        Check(report.Contains("audio output: (default)"), "support report: blank output device reads as default");
+        Check(report.Contains("anchor: Right, h-offset: 40 dip"), "support report: carries anchor and offset");
+        Check(report.Contains("hotkeys: Ctrl+Shift"), "support report: carries the hotkey modifier");
+        Check(report.Contains("peek on startup: False"), "support report: carries the startup peek toggle");
+        Check(report.Contains(@"C:\logs\floatisland.log"), "support report: includes the log path");
+        Check(report.Contains(@"C:\Program Files\FloatIsland"), "support report: includes the running directory");
 
         Log.Info($"[selftest] {(_fail == 0 ? "ALL PASS" : "FAILURES: " + _fail)}");
         return _fail == 0 ? 0 : 1;

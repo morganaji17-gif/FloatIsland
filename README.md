@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/Windows-11-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11">
     <img src="https://img.shields.io/badge/.NET-10-512BD4?style=flat-square&logo=dotnet&logoColor=white" alt=".NET 10">
     <img src="https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square" alt="MIT license">
-    <img src="https://img.shields.io/badge/Spotify-only-1DB954?style=flat-square&logo=spotify&logoColor=white" alt="Spotify only">
+    <img src="https://img.shields.io/badge/Players-Spotify%20%2B%20any-1DB954?style=flat-square&logo=spotify&logoColor=white" alt="Spotify and any SMTC player">
   </p>
 
   <p><b>A dynamic-island style overlay for Spotify on Windows 11.</b><br>
@@ -20,8 +20,9 @@
 </p>
 
 Float Island hangs from the top centre of the screen and stays out of the way. It reads
-Spotify's media session through Windows SMTC, fetches word-timed lyrics from AMLL TTML when
-available (or synced lyrics from LRCLIB and local files), and paints a compact player that morphs between a one-line pill, a
+media sessions through Windows SMTC - Spotify by default, or any player when you switch
+**Player source** - fetches word-timed lyrics from AMLL TTML when available (or synced lyrics
+from LRCLIB and local files), and paints a compact player that morphs between a one-line pill, a
 full player, a karaoke lyrics page, a quick menu and a settings surface - all inside one
 continuous shape.
 
@@ -30,7 +31,13 @@ continuous shape.
 - **Attached, not floating in the middle** - a flat top edge, flared shoulders, rounded
   lower corners, flush against the display. No title bar, no frame, no taskbar entry,
   and it never steals focus.
-- **Spotify only** - Chrome, VLC, YouTube and everything else are ignored.
+- **Spotify first, or any player** - **Spotify only** is the default; switch **Player source**
+  to **Any player** and the island follows whichever SMTC session is playing (Spotify wins
+  ties). Loopback visualizer capture stays Spotify-only.
+- **Indonesian UI** - every surface, menu row, tray label and balloon follows the Windows
+  display language; the Settings **Language** row forces System / English / Indonesian.
+  Switching language only translates display text - canonical English keys keep parsing and
+  clicks identical.
 - **Synced lyrics** - Spicy Lyrics API, AMLL TTML (real word timings when the community catalog has a match),
   LRCLIB and/or local `.ttml` / `.lrc` files, with a word-by-word karaoke sweep and breathing dots
   through a long break. Spicy Lyrics API uses the official API and requires a supported key; no secret key is shipped in the app.
@@ -45,10 +52,18 @@ continuous shape.
   device, a lyric-timing stepper, and a version chip.
 - **Looks you can tune in place** - a Settings surface inside the island: size (0.80-1.40x),
   opacity, an accent theme (album-following or fixed green / blue / pink / amber / mono),
-  a visualizer style (Bars / Dots / Pulse), the lyrics source and which monitor it sits on.
-  Sliders drag; nothing reopens a dialog.
+  a visualizer style (Bars / Dots / Pulse), the lyrics source, **Language**, **Player source**,
+  **Position** (Center / Left / Right anchor plus 20 DIP offset chips, ±400 DIP) and which
+  monitor it sits on. Sliders drag; nothing reopens a dialog.
 - **Global hotkeys** - `Ctrl+Alt+Space` / `Left` / `Right` for play-pause and track skip,
-  with a quick visual peep so a keypress always has feedback.
+  `Ctrl+Alt+I` to show/hide the island, with a quick visual peep so a keypress always has
+  feedback. The **Hotkeys** row switches the modifier pair to `Ctrl+Shift`.
+- **Lyric timing nudge** - **Shift+wheel** over the island nudges the active track's lyric
+  timing by 100 ms per notch (clamped ±5 s) and shows a transient Sync OSD with the offset.
+- **Diagnostics in the tray** - **Open logs** opens the log folder; **Copy diagnostics** copies
+  version, OS, settings and the active SMTC session to the clipboard.
+- **Peek on startup** - the 4.5 s launch peek is a tray toggle (`peekOnStartup`); turn it off
+  for a fully silent start.
 - **Out of the way** - hides itself while a fullscreen app is focused on the same monitor, and
   the overlay is click-through outside the island body.
 - **Event-driven** - no metadata polling, a slow idle tick when paused and settled, and no
@@ -102,7 +117,8 @@ changes size when you change **Size** (it grows with the content so nothing clip
 ## Requirements
 
 - **OS**: Windows 11 (process loopback needs build 20348+; degrades gracefully otherwise)
-- **App**: Spotify Desktop for Windows
+- **App**: Spotify Desktop for Windows; with `mediaSource: "AnyPlayer"` (Settings → **Player
+  source**) any player exposing a Windows SMTC session works
 - **Runtime**: .NET 10 Desktop Runtime (x64) for the framework-dependent build
 
 ## Nothing appears? (troubleshooting)
@@ -110,11 +126,14 @@ changes size when you change **Size** (it grows with the content so nothing clip
 Float Island is built to stay invisible until there is something to show, so "I ran it and
 nothing happened" is usually one of these, in order:
 
-1. **It is hidden until Spotify plays.** Launch it and you'll see a *"Waiting for
+1. **It is hidden until a player is playing.** Launch it and you'll see a *"Waiting for
    Spotify…"* pill for ~4.5 s; after that it hides itself until playback starts. Open the
-   **Spotify desktop** app and press play.
-2. **Force it up:** left-click the tray icon, or **run the app a second time** — a second
-   launch now asks the running island to show itself instead of silently exiting.
+   **Spotify desktop** app and press play - or switch **Player source** to **Any player** and
+   play anything that reports to Windows SMTC. With **Peek on startup** off there is no
+   launch peek at all.
+2. **Force it up:** left-click the tray icon, `Ctrl+Alt+I` (or `Ctrl+Shift+I`), or **run the
+   app a second time** — a second launch now asks the running island to show itself instead
+   of silently exiting.
 3. **Prove the renderer works, without Spotify:** `FloatIsland.exe --skia-demo` draws a
    sample player for a few seconds. If that appears, detection is the only question.
 4. **Antivirus.** Unsigned builds are blocked by behaviour-based AV. On a machine with
@@ -123,8 +142,10 @@ nothing happened" is usually one of these, in order:
    exception (see [SECURITY.md](SECURITY.md)), or run the assembly through the runtime:
    `dotnet .\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\FloatIsland.dll` - that
    path is not blocked, which is handy for local builds.
-5. **Check the log:** `%APPDATA%\FloatIsland\Logs\floatisland_YYYYMMDD.log`. It records
-   every show/hide, the SMTC session it found, and whether audio capture started.
+5. **Check the log:** `%APPDATA%\FloatIsland\Logs\floatisland_YYYYMMDD.log`, or tray →
+   **Open logs**. It records every show/hide, the SMTC session it found, and whether audio
+   capture started. **Copy diagnostics** puts the version, OS, settings and session snapshot
+   on the clipboard for a bug report.
 
 ## Antivirus and SmartScreen
 
@@ -309,11 +330,17 @@ The island hides itself whenever Spotify is not playing, so the tray icon is the
 | Show island | same as left-click |
 | Music / Lyrics / Settings | opens that surface, even with nothing playing |
 | Launch at startup | toggles the `HKCU\...\Run` entry (the same one the installer writes) |
+| Peek on startup | toggles the ~4.5 s launch peek (`peekOnStartup`); off means a fully silent start |
 | Check for updates | asks GitHub for the latest release; the row becomes *Update to vX* when there is one |
 | Update to vX | downloads `FloatIsland.Setup.exe` with an in-island progress surface and tray tooltip, verifies its SHA-256 against the release's `SHA256SUMS.txt`, then hands over to it - the app closes so the installer can replace it |
 | Skip vX | remembers the offered version so background checks stay quiet until a newer release appears or you run **Check for updates** again |
+| Open logs | opens `%APPDATA%\FloatIsland\Logs` in Explorer |
+| Copy diagnostics | copies version, OS, settings and the active SMTC session snapshot to the clipboard and confirms with a balloon |
 | About Float Island vX | balloon with the running version |
 | Quit | exits |
+
+The tray labels, balloon text and menu rows follow the **Language** setting (System / English /
+Indonesian); the dispatch keys stay canonical English.
 
 A few seconds after launch the app checks for a new release by itself. If one exists it says so
 in a tray balloon; nothing is downloaded until you ask. An offline or rate-limited check is not
@@ -329,22 +356,32 @@ file and refuses to run it.
 | Expanded | MUSIC | 432 x 176 | click the island | cover, title, artist, current lyric, seek, prev / play / next, lyric toggle, mascot |
 | Expanded | LYRICS | 576 x 176 | click the lyric toggle | two columns: cover/title/seek/controls left, divider, scrolling lyrics right |
 | Menu | MENU | 316 x 198-232 | right-click the island, or the tray icon | Music / Lyrics / Lyrics sync / Output: `<device>` / Launch at startup / Hide when stopped / Hide when fullscreen / Media hotkeys / Settings / Collapse / Exit |
-| Settings | SETTINGS | 316 x 292-420 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, a visualizer style picker, a lyrics-source picker, a monitor stepper, Back |
+| Settings | SETTINGS | 316 x 404-532 | the **Settings** menu row | scale + opacity sliders, an accent swatch strip, Language / Player source / Position rows, visualizer style, lyrics source, monitor stepper, Back |
 | Volume | VOLUME | 236 x 44 | scroll over the island or change the system volume | click the speaker to mute/unmute, click or drag the level track; auto-dismisses after 1.6 s |
 | Update | UPDATE | 300 x 72 | install an available release | release label, percentage and progress bar (indeterminate when the size is unknown) for the duration of the download |
+| Sync | SYNC | 300 x 44 | Shift+scroll over the island | transient lyric-timing OSD showing the resulting offset (auto-dismisses after 1.6 s) |
 
 - The expanded panel collapses again ~1.5 s after the pointer leaves. The menu, the
   Settings surface, the Volume surface and the Update surface stay put while in use.
 - The island is hidden while playback is not running, and fades out rather than
-  disappearing instantly. It peeks for ~4.5 s on launch so you can see it exists.
+  disappearing instantly. It peeks for ~4.5 s on launch so you can see it exists - turn
+  **Peek on startup** off in the tray for silence.
+- With **Player source: Any player**, the collapsed pill follows the playing SMTC session;
+  with nothing playing it shows *Waiting for a player* / *No media player - Retry* and its
+  click launches Spotify or retries discovery instead of opening an empty player.
+- Settings **Position** anchors the island Center / Left / Right on the work area and shifts
+  it in 20 DIP steps (-/+ chips, clamped to ±400 DIP).
+- Settings **Language** cycles System → English → Indonesian; System follows the Windows
+  display language.
 - Only the island body is clickable: the rest of the overlay surface is click-through, so
   it never swallows clicks meant for the desktop underneath.
 - The overlay window is 720 x 240 DIP, and it grows downward for surfaces taller than that:
-  the Settings body is 292 DIP, and 420 with the lyrics-source list open, so the monitor
+  the Settings body is 404 DIP, and 532 with the lyrics-source list open, so the monitor
   stepper and **Back** row stay inside the window instead of being clipped off the bottom.
   The grown area carries alpha 0, so it is still click-through.
 - Scrolling the mouse wheel over the island changes master volume by 4% per notch and peeks
-  the Volume surface.
+  the Volume surface. Hold **Shift** while scrolling to nudge the active track's lyric
+  timing by ±100 ms per notch (clamped ±5 s) with the Sync OSD.
 - Fullscreen hiding is per monitor: a fullscreen window on another display does not hide the
   island on this one.
 - The menu switches are the settings themselves - click a row to toggle it in place. The
@@ -439,7 +476,7 @@ Spotify can still hand out the previous track's metadata.
 
 ## Hotkeys
 
-Three global hotkeys are registered while the Skia renderer runs (toggle with the
+Four global hotkeys are registered while the Skia renderer runs (media hotkeys toggle with the
 **Media hotkeys** menu row, or `mediaHotkeys` in settings):
 
 | Keys | Action |
@@ -447,10 +484,15 @@ Three global hotkeys are registered while the Skia renderer runs (toggle with th
 | `Ctrl+Alt+Space` | play / pause |
 | `Ctrl+Alt+Left` | previous track |
 | `Ctrl+Alt+Right` | next track |
+| `Ctrl+Alt+I` | show / hide the island manually |
 
-They drive Spotify through the same SMTC transport the buttons use, and flash the pill for
-2.5 s so a keypress always gives feedback, even while paused. They are plain
-`RegisterHotKey` combos, not the hardware media keys - those stay with Spotify itself.
+The Settings **Hotkeys** row switches the modifier pair between `Ctrl+Alt` (default) and
+`Ctrl+Shift` (`hotkeyModifier`), so e.g. `Ctrl+Shift+Space` / `Left` / `Right` / `I` when a
+game or another app claims `Ctrl+Alt`. The media keys drive the active SMTC session and
+flash the pill for 2.5 s so a keypress always gives feedback, even while paused. They are
+plain `RegisterHotKey` combos, not the hardware media keys - those stay with the player
+itself. If a combo cannot be registered, a balloon names the failed combination instead of
+failing silently.
 
 ## Fullscreen
 
@@ -481,7 +523,11 @@ FloatIsland/
     IslandTiming.cs            pure offset/clock/slider maths (covered by --selftest)
   Models/                      TrackInfo, AudioLevels, AppSettings
   Services/
-    SMTCManager.cs             Spotify-only SMTC detection & transport (retry/backoff)
+    SMTCManager.cs             SMTC detection (Spotify / any player) & transport (retry/backoff)
+    Strings.cs                 English/Indonesian display labels (canonical keys stay English)
+    SupportReport.cs           diagnostics text (version, OS, settings, active session)
+    ClipboardText.cs           Win32 clipboard set (UTF-16, GlobalAlloc)
+    SpotifyLocator.cs          detect / launch Spotify Desktop
     ProcessLoopbackCapture.cs  per-process WASAPI loopback + FFT
     LyricsService.cs           provider abstraction + LRCLIB + local LRC
     LyricsCache.cs             in-memory 24h hit / 10min miss LRU cache
@@ -533,7 +579,13 @@ in `%APPDATA%\FloatIsland\settings.json`.
 | `lyricsFolder` | - | folder scanned for local lyrics |
 | `lyricsOffsetMs` | 0 | global lyric timing nudge in ms (+ = later) |
 | `lyricsOffsets` | `{}` | per-track nudges in ms keyed by track key; effective = `lyricsOffsetMs` + entry (±5 s, max 200 entries) |
-| `mediaHotkeys` | true | Ctrl+Alt+Space / Left / Right |
+| `mediaHotkeys` | true | Ctrl+Alt+Space / Left / Right / I |
+| `hotkeyModifier` | CtrlAlt | CtrlAlt / CtrlShift modifier pair for the media and show/hide hotkeys |
+| `uiLanguage` | System | System / English / Indonesian; System follows the Windows display language |
+| `mediaSource` | Spotify | Spotify / AnyPlayer (any SMTC session, playing one preferred, Spotify wins ties) |
+| `islandAnchor` | Center | Center / Left / Right anchor on the monitor work area |
+| `horizontalOffset` | 0 | shift in DIP from the anchor, clamped to ±400 |
+| `peekOnStartup` | true | ~4.5 s launch peek; false starts hidden until playback |
 | `hideWhenFullscreen` | true | menu: *Hide when fullscreen* |
 | `uiScale` | 1.0 | overall size, 0.80-1.40 (type scales with it) |
 | `opacity` | 1.0 | whole-island opacity, 0.40-1.00 |

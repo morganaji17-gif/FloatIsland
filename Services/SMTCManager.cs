@@ -21,6 +21,21 @@ public sealed class SMTCManager : IDisposable
     public bool IsSpotifyActive => _session != null;
     public GlobalSystemMediaTransportControlsSession? CurrentSession => _session;
 
+    /// <summary>Which sessions the manager follows: Spotify only, or any SMTC player.
+    /// Setting it re-evaluates the attached session and raises <see cref="SessionChanged"/>.</summary>
+    public MediaSource Mode
+    {
+        get => _mode;
+        set
+        {
+            if (_mode == value) return;
+            _mode = value;
+            AttachPreferredSession();
+            SessionChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+    private MediaSource _mode = MediaSource.Spotify;
+
     private bool _eventGuard;
 
     public async Task InitializeAsync()
@@ -125,7 +140,7 @@ public sealed class SMTCManager : IDisposable
     private void AttachPreferredSession()
     {
         if (_manager == null) return;
-        var preferred = SelectSpotifySession();
+        var preferred = SelectPreferredSession();
         if (ReferenceEquals(preferred, _session)) return;
         DetachCurrent();
         _session = preferred;
@@ -135,25 +150,81 @@ public sealed class SMTCManager : IDisposable
             _session.TimelinePropertiesChanged += OnTimelineChanged;
             _session.MediaPropertiesChanged += OnMediaChanged;
         }
-        Log.Info($"SMTC: spotify session -> {(_session != null ? $"'{_session.SourceAppUserModelId}'" : "none")}");
+        Log.Info($"SMTC: session ({_mode}) -> {(_session != null ? $"'{_session.SourceAppUserModelId}'" : "none")}");
         MediaChanged?.Invoke(this, EventArgs.Empty);
         PlaybackChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private GlobalSystemMediaTransportControlsSession? SelectSpotifySession()
+    /// <summary>One SMTC session's selection-relevant surface, split out so the selection
+    /// rule can be pinned by --selftest without a real media broker.</summary>
+    internal readonly record struct SessionCandidate(string AppId, bool IsSpotify, bool IsPlaying, bool IsCurrent);
+
+    /// <summary>Picks the session index to follow. Spotify mode only accepts a Spotify
+    /// session (or none). Any-player mode follows the playing session - ties prefer Spotify,
+    /// then the system-current session - and otherwise falls back to the current session,
+    /// then Spotify, then the first session.</summary>
+    internal static int SelectSessionIndex(IReadOnlyList<SessionCandidate> sessions, MediaSource mode)
+    {
+        if (sessions.Count == 0) return -1;
+
+        if (mode == MediaSource.Spotify)
+        {
+            for (int i = 0; i < sessions.Count; i++)
+                if (sessions[i].IsSpotify) return i;
+            return -1;
+        }
+
+        int bestPlaying = -1, firstSpotify = -1, firstCurrent = -1, firstAny = -1;
+        for (int i = 0; i < sessions.Count; i++)
+        {
+            var c = sessions[i];
+            if (firstAny < 0) firstAny = i;
+            if (c.IsSpotify && firstSpotify < 0) firstSpotify = i;
+            if (c.IsCurrent && firstCurrent < 0) firstCurrent = i;
+            if (!c.IsPlaying) continue;
+
+            if (bestPlaying < 0) { bestPlaying = i; continue; }
+            var best = sessions[bestPlaying];
+            if (c.IsSpotify && !best.IsSpotify) bestPlaying = i;
+            else if (c.IsSpotify == best.IsSpotify && c.IsCurrent && !best.IsCurrent) bestPlaying = i;
+        }
+
+        if (bestPlaying >= 0) return bestPlaying;
+        if (firstCurrent >= 0) return firstCurrent;
+        if (firstSpotify >= 0) return firstSpotify;
+        return firstAny;
+    }
+
+    private GlobalSystemMediaTransportControlsSession? SelectPreferredSession()
     {
         try
         {
             var sessions = _manager!.GetSessions();
-            if (sessions == null || sessions.Count == 0) return null;
+            if (sessions == null || sessions.Count == 0)
+            {
+                Log.Debug($"SMTC: no sessions ({_mode})");
+                return null;
+            }
+            var current = _manager.GetCurrentSession();
+            var candidates = new List<SessionCandidate>(sessions.Count);
             foreach (var s in sessions)
             {
-                var id = s.SourceAppUserModelId ?? "<null>";
-                Log.Debug($"SMTC: session '{id}'");
+                string id = s.SourceAppUserModelId ?? "";
+                bool playing = false;
+                try
+                {
+                    playing = s.GetPlaybackInfo()?.PlaybackStatus
+                        == GlobalSystemMediaTransportControlsSessionPlaybackStatus.Playing;
+                }
+                catch { }
+                candidates.Add(new SessionCandidate(id, TrackInfo.IsSpotifyApp(id), playing,
+                    ReferenceEquals(s, current)));
+                Log.Debug($"SMTC: candidate '{id}' spotify={TrackInfo.IsSpotifyApp(id)} playing={playing}");
             }
-            for (int i = 0; i < sessions.Count; i++)
-                if (TrackInfo.IsSpotifyApp(sessions[i].SourceAppUserModelId)) return sessions[i];
-            return null;
+            int index = SelectSessionIndex(candidates, _mode);
+            if (index < 0) return null;
+            Log.Debug($"SMTC: picked index {index} ({candidates[index].AppId})");
+            return sessions[index];
         }
         catch (Exception ex)
         {

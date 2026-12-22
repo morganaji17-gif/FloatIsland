@@ -70,9 +70,41 @@ public sealed class AppSettings
     /// clears it.</summary>
     [JsonPropertyName("skippedUpdateVersion")]
     public string SkippedUpdateVersion { get; set; } = string.Empty;
+
+    /// <summary>UI language: System follows Windows' display language, otherwise forced.</summary>
+    [JsonPropertyName("uiLanguage")]
+    public UiLanguage UiLanguage { get; set; } = UiLanguage.System;
+
+    /// <summary>Which SMTC sessions the island follows: Spotify only, or any player.</summary>
+    [JsonPropertyName("mediaSource")]
+    public MediaSource MediaSource { get; set; } = MediaSource.Spotify;
+
+    /// <summary>Modifier pair for the global media hotkeys and Ctrl+Alt+I show/hide.</summary>
+    [JsonPropertyName("hotkeyModifier")]
+    public HotkeyModifier HotkeyModifier { get; set; } = HotkeyModifier.CtrlAlt;
+
+    /// <summary>Horizontal anchor on the work area: centre, left edge, or right edge.</summary>
+    [JsonPropertyName("islandAnchor")]
+    public IslandAnchor IslandAnchor { get; set; } = IslandAnchor.Center;
+
+    /// <summary>Horizontal shift in DIP from the chosen anchor, negative = left, positive = right.</summary>
+    [JsonPropertyName("horizontalOffset")]
+    public int HorizontalOffset { get; set; }
+
+    /// <summary>Show the island for a few seconds at launch even when nothing is playing.</summary>
+    [JsonPropertyName("peekOnStartup")]
+    public bool PeekOnStartup { get; set; } = true;
 }
 
 public enum AccentMode { Album = 0, Green = 1, Blue = 2, Pink = 3, Amber = 4, Mono = 5 }
+
+public enum UiLanguage { System = 0, English = 1, Indonesian = 2 }
+
+public enum MediaSource { Spotify = 0, AnyPlayer = 1 }
+
+public enum HotkeyModifier { CtrlAlt = 0, CtrlShift = 1 }
+
+public enum IslandAnchor { Center = 0, Left = 1, Right = 2 }
 
 public enum VisualizerStyle { Bars = 0, Dots = 1, Pulse = 2 }
 

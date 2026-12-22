@@ -18,6 +18,31 @@ public static class Log
 
     private static string CurrentFile => Path.Combine(LogDir, $"floatisland_{DateTime.Now:yyyyMMdd}.log");
 
+    /// <summary>Directory the daily log files live in (opened by the tray "Open logs" row).</summary>
+    public static string FolderPath => LogDir;
+
+    /// <summary>Full path of today's log file, for the diagnostics block.</summary>
+    public static string CurrentPath => CurrentFile;
+
+    /// <summary>Opens the log folder in Explorer. Returns false when the shell refuses.</summary>
+    public static bool OpenFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(LogDir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{LogDir}\"")
+            {
+                UseShellExecute = true
+            });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("[logs] open folder: " + ex.Message);
+            return false;
+        }
+    }
+
     private static void Write(string level, string message)
     {
         lock (Locker)

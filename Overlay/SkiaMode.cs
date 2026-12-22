@@ -88,6 +88,16 @@ internal static class SkiaMode
     private static bool _shown;
     private static float _visAlpha, _visScale = 1f;
     private static long _forceShowUntil;
+    /// <summary>Set by the show/hide hotkey: suppresses the automatic "playing" show until the
+    /// user toggles it back (or shows the island from the tray).</summary>
+    private static bool _manualHidden;
+    /// <summary>No media session at all for the active source mode; drives the actionable
+    /// collapsed label and its Open/Retry click.</summary>
+    private static bool _noPlayer;
+    /// <summary>Expiry (Environment.TickCount64) and value shown on the transient Sync OSD.</summary>
+    private static long _syncUntil;
+    private static int _syncShownMs;
+    private const int SyncOsdMs = 1600;
     private static long _leftAt;
     private static long _lastMonCheck;
     private static int _hover = -1, _menuHover = -1;
@@ -146,10 +156,16 @@ internal static class SkiaMode
         Menu[10] = "Exit";
     }
 
-    /// <summary>Ctrl+Alt+Space / Left / Right drive Spotify through SMTC, with a short peek
-    /// so the keypress has visible feedback even when playback is paused.</summary>
+    /// <summary>Media hotkeys drive the active SMTC session through play/pause, next and previous,
+    /// with a short peek so the keypress has visible feedback even when playback is paused. The
+    /// toggle hotkey hides/shows the island itself.</summary>
     private static void OnHotkey(int id)
     {
+        if (id == OverlayWindow.HkToggle)
+        {
+            ToggleManualHidden();
+            return;
+        }
         _ = id switch
         {
             OverlayWindow.HkPlayPause => Smtc.TogglePlayPauseAsync(),
@@ -162,24 +178,49 @@ internal static class SkiaMode
         if (_surface != Surface.Menu) SetSurface(Surface.Collapsed);
     }
 
+    private static void ToggleManualHidden()
+    {
+        _manualHidden = !_manualHidden;
+        if (!_manualHidden)
+        {
+            _forceShowUntil = Environment.TickCount64 + 4000;
+            SetSurface(Surface.Collapsed);
+        }
+        else
+        {
+            _forceShowUntil = 0;
+        }
+        Log.Info($"[skia] manual hidden {_manualHidden}");
+    }
+
     private static void ApplyHotkeys()
     {
         OverlayWindow.UnregisterHotkeys(_window.Handle);
-        if (!Settings.Current.MediaHotkeys)
+        uint mods = OverlayWindow.ModifiersFor(Settings.Current.HotkeyModifier);
+        string modLabel = IslandRenderer.HotkeyModifierLabel(Settings.Current.HotkeyModifier);
+        var failed = new List<string>();
+        if (Settings.Current.MediaHotkeys)
         {
-            Log.Info("[skia] media hotkeys disabled");
-            return;
+            if (!_window.RegisterHotkey(OverlayWindow.HkPlayPause, mods, OverlayWindow.VK_SPACE)) failed.Add("Space");
+            if (!_window.RegisterHotkey(OverlayWindow.HkNext, mods, OverlayWindow.VK_RIGHT)) failed.Add("Right");
+            if (!_window.RegisterHotkey(OverlayWindow.HkPrev, mods, OverlayWindow.VK_LEFT)) failed.Add("Left");
+            Log.Info($"[skia] media hotkeys {modLabel}+Space/Right/Left failed=[{string.Join(",", failed)}]");
         }
-        uint mods = OverlayWindow.MOD_CONTROL | OverlayWindow.MOD_ALT | OverlayWindow.MOD_NOREPEAT;
-        bool play = _window.RegisterHotkey(OverlayWindow.HkPlayPause, mods, OverlayWindow.VK_SPACE);
-        bool next = _window.RegisterHotkey(OverlayWindow.HkNext, mods, OverlayWindow.VK_RIGHT);
-        bool prev = _window.RegisterHotkey(OverlayWindow.HkPrev, mods, OverlayWindow.VK_LEFT);
-        Log.Info($"[skia] media hotkeys Ctrl+Alt+Space={play} Right={next} Left={prev}" +
-                 (play || next || prev ? "" : " (all failed - already taken?)"));
+        else Log.Info("[skia] media hotkeys disabled");
+
+        bool toggleOk = _window.RegisterHotkey(OverlayWindow.HkToggle, mods, OverlayWindow.VK_I);
+        if (!toggleOk) failed.Add("I");
+        Log.Info($"[skia] toggle hotkey {modLabel}+I={toggleOk}");
+
+        if (failed.Count > 0)
+            _window.ShowBalloon(Strings.T("Hotkeys unavailable"),
+                $"{Strings.T("Could not register")} {modLabel}+{string.Join("/", failed)} — {Strings.T("another app is already using them.")}",
+                warning: true);
     }
 
     public static void Run()
     {
+        Strings.Configure(Settings.Current.UiLanguage);
         _window = new OverlayWindow(WinW, WinH);
         _renderer = new IslandRenderer(Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts"));
 
@@ -214,6 +255,8 @@ internal static class SkiaMode
         if (Math.Abs(Settings.Current.UiScale - 1.0) > 0.001)
             _window.Resize(WinW * Settings.Current.UiScale, WindowHeightDip() * Settings.Current.UiScale);
         _window.VerticalOffsetDip = Settings.Current.VerticalOffset;
+        _window.Anchor = Settings.Current.IslandAnchor;
+        _window.HorizontalOffsetDip = Settings.Current.HorizontalOffset;
         _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
         _sysAnimations = OverlayWindow.SystemAnimationsEnabled();
         _animate = Settings.Current.EnableAnimations && _sysAnimations;
@@ -232,6 +275,7 @@ internal static class SkiaMode
         };
         _vol = AudioOutput.Volume; _volMuted = AudioOutput.Muted;
 
+        Smtc.Mode = Settings.Current.MediaSource;
         var smtc = Smtc;
         _ = Task.Run(async () =>
         {
@@ -255,15 +299,30 @@ internal static class SkiaMode
         });
 
         // Peek on launch so the user can see the island exists even before Spotify plays.
-        _forceShowUntil = Environment.TickCount64 + 4500;
-        _window.Show();
+        // The peek is a preference: with it off the timer still runs and the island appears
+        // only when playback, the tray or the hotkey asks for it.
+        if (Settings.Current.PeekOnStartup)
+        {
+            _forceShowUntil = Environment.TickCount64 + 4500;
+            _window.Show();
+        }
         _window.StartTimer(TimerMs);
         _window.EnableTray(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"),
-                           $"Float Island {UpdateService.CurrentLabel} - left click to show");
+                           $"Float Island {UpdateService.CurrentLabel} - {Strings.T("left click to show")}");
         _window.TrayMenu = BuildTrayMenu;
         _window.OnTrayCommand = OnTrayCommand;
-        _window.OnTrayActivate = () => { _forceShowUntil = Environment.TickCount64 + 5000; SetSurface(Surface.Collapsed); };
-        _window.OnShowRequested = () => { _forceShowUntil = Environment.TickCount64 + 6000; SetSurface(Surface.Collapsed); };
+        _window.OnTrayActivate = () =>
+        {
+            _manualHidden = false;
+            _forceShowUntil = Environment.TickCount64 + 5000;
+            SetSurface(Surface.Collapsed);
+        };
+        _window.OnShowRequested = () =>
+        {
+            _manualHidden = false;
+            _forceShowUntil = Environment.TickCount64 + 6000;
+            SetSurface(Surface.Collapsed);
+        };
         _window.OnHotkey = OnHotkey;
         ApplyHotkeys();
 
@@ -296,27 +355,34 @@ internal static class SkiaMode
     {
         var items = new List<OverlayWindow.TrayItem>
         {
-            new("Show island"),
+            new(Strings.T("Show island"), Command: "Show island"),
             new("", Separator: true),
-            new("Music"),
-            new("Lyrics"),
-            new("Settings"),
+            new(Strings.T("Music"), Command: "Music"),
+            new(Strings.T("Lyrics"), Command: "Lyrics"),
+            new(Strings.T("Settings"), Command: "Settings"),
             new("", Separator: true),
-            new("Launch at startup", Checked: Startup.IsEnabled),
+            new(Strings.T("Launch at startup"), Checked: Startup.IsEnabled, Command: "Launch at startup"),
+            new(Strings.T("Peek on startup"), Checked: Settings.Current.PeekOnStartup, Command: "Peek on startup"),
+            new("", Separator: true),
         };
 
         // An MSIX install is updated by the App Installer, not by this app downloading a setup
         // binary, so the rows simply are not there.
         if (!UpdateService.IsPackaged)
         {
-            items.Add(new(_pendingUpdate == null ? "Check for updates" : $"Update to {_pendingUpdate.Label}\u2026"));
+            items.Add(new(Strings.T("Check for updates"), Command: "Check for updates"));
             if (_pendingUpdate != null)
-                items.Add(new($"Skip {_pendingUpdate.Label}"));
+            {
+                items.Add(new($"{Strings.T("Update to")} {_pendingUpdate.Label}\u2026", Command: "Update to"));
+                items.Add(new($"{Strings.T("Skip")} {_pendingUpdate.Label}", Command: "Skip"));
+            }
+            items.Add(new("", Separator: true));
         }
 
-        items.Add(new("", Separator: true));
-        items.Add(new($"About Float Island {UpdateService.CurrentLabel}"));
-        items.Add(new("Quit"));
+        items.Add(new(Strings.T("Open logs"), Command: "Open logs"));
+        items.Add(new(Strings.T("Copy diagnostics"), Command: "Copy diagnostics"));
+        items.Add(new($"{Strings.T("About")} Float Island {UpdateService.CurrentLabel}", Command: "About"));
+        items.Add(new(Strings.T("Quit"), Command: "Quit"));
         return items;
     }
 
@@ -324,12 +390,13 @@ internal static class SkiaMode
     {
         var items = BuildTrayMenu();
         if (index < 0 || index >= items.Count) return;
-        string label = items[index].Text;
-        Log.Info($"[skia] tray command '{label}'");
+        string cmd = items[index].Command ?? items[index].Text;
+        Log.Info($"[skia] tray command '{cmd}'");
 
-        switch (label)
+        switch (cmd)
         {
             case "Show island":
+                _manualHidden = false;
                 _forceShowUntil = Environment.TickCount64 + 5000;
                 SetSurface(Surface.Collapsed);
                 return;
@@ -340,6 +407,11 @@ internal static class SkiaMode
                 Startup.IsEnabled = !Startup.IsEnabled;
                 RebuildMenu();
                 return;
+            case "Peek on startup":
+                Settings.Current.PeekOnStartup = !Settings.Current.PeekOnStartup;
+                Settings.Save();
+                Log.Info($"[skia] peek on startup {Settings.Current.PeekOnStartup}");
+                return;
             case "Check for updates":
                 // A manual check overrides an earlier "Skip this version".
                 if (Settings.Current.SkippedUpdateVersion.Length > 0)
@@ -349,21 +421,48 @@ internal static class SkiaMode
                 }
                 _ = CheckForUpdatesAsync(userInitiated: true);
                 return;
+            case "Update to":
+                _ = InstallUpdateAsync();
+                return;
+            case "Skip":
+                SkipPendingUpdate();
+                return;
+            case "Open logs":
+                if (!Log.OpenFolder())
+                    _window.ShowBalloon("Float Island", Strings.T("Could not open the log folder."), warning: true);
+                return;
+            case "Copy diagnostics":
+            {
+                string report = SupportReport.Build(
+                    UpdateService.CurrentLabel,
+                    Environment.OSVersion.VersionString,
+                    Settings.Current,
+                    Smtc.CurrentSession != null,
+                    SpotifyLocator.IsRunning(),
+                    AudioOutput.DeviceName,
+                    Log.CurrentPath,
+                    UpdateService.RunningDir);
+                if (ClipboardText.Set(report))
+                    _window.ShowBalloon("Float Island", Strings.T("Diagnostics copied"));
+                else
+                    _window.ShowBalloon("Float Island",
+                        Strings.T("Could not copy diagnostics to the clipboard."), warning: true);
+                return;
+            }
+            case "About":
+                _window.ShowBalloon($"Float Island {UpdateService.CurrentLabel}",
+                    Strings.T("Dynamic island for Spotify. Right-click for the menu, click the island to resize it."));
+                return;
             case "Quit":
                 _window.Close();
                 return;
         }
-
-        if (label.StartsWith("Skip ", StringComparison.Ordinal)) { SkipPendingUpdate(); return; }
-        if (label.StartsWith("Update to ", StringComparison.Ordinal)) { _ = InstallUpdateAsync(); return; }
-        if (label.StartsWith("About ", StringComparison.Ordinal))
-            _window.ShowBalloon($"Float Island {UpdateService.CurrentLabel}",
-                                "Dynamic island for Spotify. Right-click for the menu, click the island to resize it.");
     }
 
     /// <summary>Surfaces a panel even while nothing is playing (the island is otherwise hidden).</summary>
     private static void ShowSurface(Surface surface)
     {
+        _manualHidden = false;
         _forceShowUntil = Environment.TickCount64 + 8000;
         SetSurface(surface);
         if (!_window.IsVisible) _window.Show();
@@ -377,7 +476,7 @@ internal static class SkiaMode
             Log.Info("[update] skipped: this is an MSIX install, Windows updates it");
             if (userInitiated)
                 _window.ShowBalloon("Float Island",
-                    "This is a packaged (MSIX) install - Windows keeps it up to date.");
+                    Strings.T("This is a packaged (MSIX) install - Windows keeps it up to date."));
             return;
         }
 
@@ -385,7 +484,7 @@ internal static class SkiaMode
         _updateCheckRunning = true;
         try
         {
-            if (userInitiated) _window.ShowBalloon("Float Island", "Checking for updates\u2026");
+            if (userInitiated) _window.ShowBalloon("Float Island", Strings.T("Checking for updates\u2026"));
             _pendingUpdate = await Updater.CheckAsync(UpdateService.Current);
 
             if (_pendingUpdate != null &&
@@ -398,12 +497,13 @@ internal static class SkiaMode
             if (_pendingUpdate == null)
             {
                 if (userInitiated)
-                    _window.ShowBalloon("Float Island", $"You are on the latest version ({UpdateService.CurrentLabel}).");
+                    _window.ShowBalloon("Float Island",
+                        $"{Strings.T("You are on the latest version")} ({UpdateService.CurrentLabel}).");
                 return;
             }
 
-            _window.ShowBalloon("Update available",
-                $"Float Island {_pendingUpdate.Label} is out. Right-click the tray icon and choose Update to install it.");
+            _window.ShowBalloon(Strings.T("Update available"),
+                $"Float Island {_pendingUpdate.Label} {Strings.T("is out. Right-click the tray icon and choose Update to install it.")}");
         }
         catch (Exception ex) { Log.Debug("[update] " + ex.Message); }
         finally { _updateCheckRunning = false; }
@@ -420,8 +520,8 @@ internal static class SkiaMode
         Settings.Save();
         _pendingUpdate = null;
         Log.Info($"[update] skipped {version}");
-        _window.ShowBalloon("Update skipped",
-            $"Float Island {info.Label} will not be offered again. Choose Check for updates to re-enable.");
+        _window.ShowBalloon(Strings.T("Update skipped"),
+            $"Float Island {info.Label} {Strings.T("will not be offered again. Choose Check for updates to re-enable.")}");
     }
 
     /// <summary>Downloads the setup asset and hands over to it. Falls back to the release page
@@ -434,7 +534,7 @@ internal static class SkiaMode
 
         if (!info.SelfInstallable)
         {
-            _window.ShowBalloon("Float Island", $"Opening the {info.Label} download page\u2026");
+            _window.ShowBalloon("Float Island", $"{Strings.T("Opening the")} {info.Label} {Strings.T("download page")}\u2026");
             UpdateService.OpenReleasePage(info.PageUrl);
             return;
         }
@@ -446,20 +546,19 @@ internal static class SkiaMode
         if (target == null)
         {
             Log.Info("[update] portable copy - not self-installing");
-            _window.ShowBalloon("Portable copy",
-                $"This copy runs from {UpdateService.RunningDir}. Opening the {info.Label} download " +
-                "page - unzip it over the same folder to update.");
+            _window.ShowBalloon(Strings.T("Portable copy"),
+                $"{Strings.T("This copy runs from")} {UpdateService.RunningDir}. {Strings.T("Opening the")} {info.Label} {Strings.T("download page")} - {Strings.T("unzip it over the same folder to update.")}");
             UpdateService.OpenReleasePage(info.PageUrl);
             return;
         }
 
-        _window.ShowBalloon("Downloading update",
-            $"Float Island {info.Label} \u2014 the app closes, updates in place and restarts.");
+        _window.ShowBalloon(Strings.T("Downloading update"),
+            $"Float Island {info.Label} \u2014 {Strings.T("the app closes, updates in place and restarts.")}");
 
         // The download lives in its own island surface with a real byte counter, instead of
         // going quiet behind a single balloon that disappears after a few seconds.
         if (_surface is not (Surface.Update or Surface.Volume or Surface.Menu)) _beforeMenu = _surface;
-        _updateLabel = $"Downloading {info.Label}\u2026";
+        _updateLabel = $"{Strings.T("Downloading")} {info.Label}\u2026";
         _updatePercent = -1;
         _downloadingUpdate = true;
         SetSurface(Surface.Update);
@@ -486,8 +585,8 @@ internal static class SkiaMode
                 {
                     lastTip = now;
                     _window.UpdateTrayTip(pct >= 0
-                        ? $"Float Island - downloading {info.Label} ({pct}%)"
-                        : $"Float Island - downloading {info.Label}");
+                        ? $"Float Island - {Strings.T("Downloading")} {info.Label} ({pct}%)"
+                        : $"Float Island - {Strings.T("Downloading")} {info.Label}");
                 }
             });
 
@@ -498,8 +597,9 @@ internal static class SkiaMode
             }
             else
             {
-                _window.ShowBalloon("Update failed", "Could not download the installer. Opening the release page.",
-                                    warning: true);
+                _window.ShowBalloon(Strings.T("Update failed"),
+                    Strings.T("Could not download the installer. Opening the release page."),
+                    warning: true);
                 UpdateService.OpenReleasePage(info.PageUrl);
             }
         }
@@ -507,7 +607,7 @@ internal static class SkiaMode
         {
             _downloadingUpdate = false;
             _updatePercent = -1;
-            _window.UpdateTrayTip($"Float Island {UpdateService.CurrentLabel} - left click to show");
+            _window.UpdateTrayTip($"Float Island {UpdateService.CurrentLabel} - {Strings.T("left click to show")}");
         }
     }
 
@@ -564,7 +664,8 @@ internal static class SkiaMode
 
         // Show/hide with a fade + shrink (instant ShowWindow on start, animated on pause).
         bool forced = now < _forceShowUntil;
-        bool want = !_fullscreen && (_playing || (!Settings.Current.HideWhenMusicStops && _hasTrack) || forced || _downloadingUpdate);
+        bool want = !_manualHidden && !_fullscreen
+            && (_playing || (!Settings.Current.HideWhenMusicStops && _hasTrack) || forced || _downloadingUpdate);
         if (want && !_shown)
         {
             _shown = true; _visAlpha = 0f; _window.Show2();
@@ -587,11 +688,14 @@ internal static class SkiaMode
         if (_surface == Surface.Volume && now > _volumeUntil) SetSurface(_beforeMenu);
         // the update surface lives only for the length of the download
         if (_surface == Surface.Update && !_downloadingUpdate) SetSurface(_beforeMenu);
+        // the lyric-sync OSD is transient and returns to the surface that was showing
+        if (_surface == Surface.Sync && now > _syncUntil) SetSurface(_beforeMenu);
 
         if (Settings.Current.MonitorIndex < 0 && now - _lastMonCheck > 300) { _lastMonCheck = now; _window.FollowCursorMonitor(); }
 
         if (!_mouseInside && _surface != Surface.Collapsed && _surface != Surface.Menu
             && _surface != Surface.Settings && _surface != Surface.Volume && _surface != Surface.Update
+            && _surface != Surface.Sync
             && _leftAt != 0 && now - _leftAt > CollapseAfterMs)
             SetSurface(Surface.Collapsed);
 
@@ -623,9 +727,13 @@ internal static class SkiaMode
             f.LyricLine = _index >= 0 && _index < Lines.Count ? Lines[_index] : "";
             f.Line = !string.IsNullOrEmpty(f.LyricLine)
                 ? f.LyricLine
-                : !string.IsNullOrWhiteSpace(_title)
-                    ? (string.IsNullOrWhiteSpace(_artist) ? _title : _title + " \u2014 " + _artist)
-                    : "Waiting for Spotify\u2026";
+                : _noPlayer
+                    ? IslandRenderer.NoPlayerLabel(Settings.Current.MediaSource)
+                    : !string.IsNullOrWhiteSpace(_title)
+                        ? (string.IsNullOrWhiteSpace(_artist) ? _title : _title + " \u2014 " + _artist)
+                        : IslandRenderer.WaitingLabel(Settings.Current.MediaSource);
+            f.NoPlayer = _noPlayer;
+            f.SyncOffsetMs = _syncShownMs;
             bool visualizer = Settings.Current.VisualizerEnabled;
             if (visualizer && _playing) _capture?.ReadSnapshot(Levels);
             f.Bars = visualizer ? Levels.Bars : null;
@@ -673,17 +781,21 @@ internal static class SkiaMode
                      : _surface == Surface.Music ? 432 * s
                      : _surface == Surface.Lyrics ? 576 * s
                      : _surface == Surface.Volume ? 236 * s
+                     : _surface == Surface.Sync ? 300 * s
                      : _surface == Surface.Update ? 300 * s : 316 * s;
         float targetH = _surface == Surface.Collapsed ? 36 * s
                      : _surface == Surface.Menu ? IslandRenderer.MenuHeightPx(Menu.Length) * s
                      : _surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(_lyricsSourceExpanded) * s
                      : _surface == Surface.Volume ? 44 * s
+                     : _surface == Surface.Sync ? 44 * s
                      : _surface == Surface.Update ? 72 * s : 176 * s;
         float targetR = _surface == Surface.Collapsed ? 18 * s : _surface == Surface.Menu ? 26 * s
                      : _surface == Surface.Settings ? 28 * s
                      : _surface == Surface.Volume ? 22 * s
+                     : _surface == Surface.Sync ? 22 * s
                      : _surface == Surface.Update ? 24 * s : 32 * s;
-        float targetF = _surface == Surface.Collapsed || _surface == Surface.Volume ? 16 * s
+        float targetF = _surface == Surface.Collapsed || _surface == Surface.Volume || _surface == Surface.Sync
+                     ? 16 * s
                      : _surface == Surface.Update ? 22 * s : 28 * s;
 
         Step(targetW, ref _mw, ref _vw, dt);
@@ -735,6 +847,11 @@ internal static class SkiaMode
         f.MonitorIndex = Settings.Current.MonitorIndex;
         f.MonitorCount = _monCount;
         f.Accent = Settings.Current.Accent;
+        f.Language = Settings.Current.UiLanguage;
+        f.MediaSource = Settings.Current.MediaSource;
+        f.HotkeyModifier = Settings.Current.HotkeyModifier;
+        f.Anchor = Settings.Current.IslandAnchor;
+        f.HorizontalOffset = Settings.Current.HorizontalOffset;
         f.AccentOverride = Settings.Current.Accent == AccentMode.Album
             ? null : IslandRenderer.AccentColorFor(Settings.Current.Accent);
 
@@ -1145,9 +1262,14 @@ internal static class SkiaMode
             SetSurface(_beforeMenu);
             return;
         }
-        if (_surface == Surface.Update) return;
+        if (_surface is Surface.Update or Surface.Sync) return;
 
-        if (_surface == Surface.Collapsed) { SetSurface(Surface.Music); return; }
+        if (_surface == Surface.Collapsed)
+        {
+            if (_noPlayer) { OpenPlayer(); return; }
+            SetSurface(Surface.Music);
+            return;
+        }
 
         if (Inside(_hit.LyricsToggle, x, y)) { SetSurface(_surface == Surface.Lyrics ? Surface.Music : Surface.Lyrics); return; }
         if (Inside(_hit.Play, x, y)) { _ = Smtc.TogglePlayPauseAsync(); return; }
@@ -1163,6 +1285,31 @@ internal static class SkiaMode
             return;
         }
         SetSurface(Surface.Collapsed);
+    }
+
+    /// <summary>Collapsed-pill click while nothing is attached. Spotify mode launches Spotify and
+    /// re-probes; any-player mode re-runs discovery and tells the user playback will be picked up
+    /// once it starts.</summary>
+    private static void OpenPlayer()
+    {
+        if (Settings.Current.MediaSource == MediaSource.Spotify)
+        {
+            bool opened = SpotifyLocator.Open();
+            if (opened)
+            {
+                _window.ShowBalloon("Float Island", Strings.T("Trying to open Spotify\u2026"));
+                _ = RefreshAfterAsync(2500);
+            }
+            else
+            {
+                _window.ShowBalloon("Float Island", Strings.T("Spotify not detected"), warning: true);
+            }
+            return;
+        }
+
+        _window.ShowBalloon(Strings.T("No player active"),
+            Strings.T("Start playback in any media player and the island will pick it up."));
+        _ = RefreshAsync();
     }
 
     /// <summary>The "Lyrics sync" menu row: left third = earlier, middle = reset, right third = later.</summary>
@@ -1232,6 +1379,66 @@ internal static class SkiaMode
                 SetSurface(Surface.Settings);
                 return;
             }
+
+        // language: System -> English -> Indonesian (System follows Windows)
+        if (Inside(_hit.SettingsLanguage, x, y))
+        {
+            Settings.Current.UiLanguage = IslandTiming.NextEnum(Settings.Current.UiLanguage);
+            Strings.Configure(Settings.Current.UiLanguage);
+            Settings.Save();
+            Log.Info($"[skia] ui language {Settings.Current.UiLanguage} (resolved {Strings.Resolved})");
+            SetSurface(Surface.Settings);
+            return;
+        }
+
+        // player source: Spotify only <-> any SMTC player
+        if (Inside(_hit.SettingsMediaSource, x, y))
+        {
+            Settings.Current.MediaSource = IslandTiming.NextEnum(Settings.Current.MediaSource);
+            Smtc.Mode = Settings.Current.MediaSource;
+            Settings.Save();
+            Log.Info($"[skia] media source {Settings.Current.MediaSource}");
+            _ = RefreshAsync();
+            SetSurface(Surface.Settings);
+            return;
+        }
+
+        // position anchor pill: Center -> Left -> Right
+        if (Inside(_hit.SettingsAnchor, x, y))
+        {
+            Settings.Current.IslandAnchor = IslandTiming.NextEnum(Settings.Current.IslandAnchor);
+            Settings.Save();
+            _window.Anchor = Settings.Current.IslandAnchor;
+            _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
+            Log.Info($"[skia] anchor {Settings.Current.IslandAnchor}");
+            SetSurface(Surface.Settings);
+            return;
+        }
+
+        // position -/+ chips: 20 DIP steps, clamped to ±400 DIP
+        if (Inside(_hit.SettingsAnchorMinus, x, y) || Inside(_hit.SettingsAnchorPlus, x, y))
+        {
+            int steps = Inside(_hit.SettingsAnchorPlus, x, y) ? 1 : -1;
+            Settings.Current.HorizontalOffset =
+                SettingsManager.NudgeHorizontalOffset(Settings.Current.HorizontalOffset, steps);
+            Settings.Save();
+            _window.HorizontalOffsetDip = Settings.Current.HorizontalOffset;
+            _window.PlaceOnMonitor(Settings.Current.MonitorIndex);
+            Log.Info($"[skia] horizontal offset {Settings.Current.HorizontalOffset} dip");
+            SetSurface(Surface.Settings);
+            return;
+        }
+
+        // hotkey modifier: Ctrl+Alt -> Ctrl+Shift (re-registers media keys and the toggle key)
+        if (Inside(_hit.SettingsHotkeys, x, y))
+        {
+            Settings.Current.HotkeyModifier = IslandTiming.NextEnum(Settings.Current.HotkeyModifier);
+            Settings.Save();
+            ApplyHotkeys();
+            Log.Info($"[skia] hotkey modifier {Settings.Current.HotkeyModifier}");
+            SetSurface(Surface.Settings);
+            return;
+        }
 
         // visualizer style cycles Bars -> Dots -> Pulse
         if (Inside(_hit.SettingsVisualizer, x, y))
@@ -1313,11 +1520,18 @@ internal static class SkiaMode
         AudioOutput.SetVolume(v);
     }
 
-    /// <summary>Wheel over the island body: one notch = 4% master volume, and the Volume
+    /// <summary>Wheel over the island body: Shift nudges lyric timing ±100 ms per notch and
+    /// shows the transient Sync OSD; otherwise one notch = 4% master volume, and the Volume
     /// surface peeks for its usual hold window. Ignored on the menu/settings/update panels.</summary>
-    private static void OnWheel(int delta)
+    private static void OnWheel(int delta, bool shift)
     {
         if (_surface is not (Surface.Collapsed or Surface.Music or Surface.Lyrics or Surface.Volume)) return;
+        if (shift && _surface != Surface.Volume)
+        {
+            int step = IslandTiming.WheelNudgeMs(delta);
+            if (step != 0) NudgeLyricsSync(step);
+            return;
+        }
         float next = IslandTiming.WheelVolume(_vol, delta);
         if (Math.Abs(next - _vol) < 0.0005f && !_volMuted) return;
         if (_surface != Surface.Volume) _beforeMenu = _surface;
@@ -1325,6 +1539,40 @@ internal static class SkiaMode
         _volumeUntil = Environment.TickCount64 + VolumeHoldMs;
         AudioOutput.SetVolume(next);
         SetSurface(Surface.Volume);
+    }
+
+    /// <summary>Applies a Shift+wheel lyric-timing step to the active track's own entry, or to
+    /// the global offset when no track is attached, saves, and shows the transient Sync OSD
+    /// carrying the resulting effective offset.</summary>
+    private static void NudgeLyricsSync(int stepMs)
+    {
+        if (stepMs == 0) return;
+        string? key;
+        int applied;
+        lock (Gate)
+        {
+            key = _trackKey;
+            if (key != null)
+            {
+                var offsets = Settings.Current.LyricsOffsets;
+                offsets.TryGetValue(key, out int cur);
+                int next = IslandTiming.NudgeOffset(cur, stepMs);
+                if (next == 0) offsets.Remove(key);
+                else offsets[key] = next;
+            }
+            else
+            {
+                Settings.Current.LyricsOffsetMs =
+                    IslandTiming.NudgeOffset(Settings.Current.LyricsOffsetMs, stepMs);
+            }
+            _lyricsOffsetMs = IslandTiming.ResolveOffsetMs(Settings.Current.LyricsOffsetMs, TrackOffset(key));
+            applied = _lyricsOffsetMs;
+            _syncShownMs = applied;
+        }
+        Settings.Save();
+        _syncUntil = Environment.TickCount64 + SyncOsdMs;
+        Log.Info($"[skia] lyrics sync nudge {stepMs:+0;-0} ms -> {applied} ms (track={key ?? "-"})");
+        SetSurface(Surface.Sync);
     }
 
     private static void ApplySlider(float x, float y)
@@ -1373,6 +1621,10 @@ internal static class SkiaMode
         if (Inside(_hit.SettingsBack, x, y)) return true;
         if (Inside(_hit.SettingsMonMinus, x, y) || Inside(_hit.SettingsMonPlus, x, y)) return true;
         if (Inside(_hit.SettingsLyricsSource, x, y) || Inside(_hit.SettingsVisualizer, x, y)) return true;
+        if (Inside(_hit.SettingsLanguage, x, y) || Inside(_hit.SettingsMediaSource, x, y)) return true;
+        if (Inside(_hit.SettingsHotkeys, x, y)) return true;
+        if (Inside(_hit.SettingsAnchor, x, y)) return true;
+        if (Inside(_hit.SettingsAnchorMinus, x, y) || Inside(_hit.SettingsAnchorPlus, x, y)) return true;
         foreach (var r in _hit.SettingsLyricsOptions) if (Inside(r, x, y)) return true;
         foreach (var r in _hit.SettingsSwatches) if (Inside(r, x, y)) return true;
         return Inside(_hit.SettingsScale, x, y) || Inside(_hit.SettingsOpacity, x, y);
@@ -1382,15 +1634,15 @@ internal static class SkiaMode
 
     private static void SetSurface(Surface s)
     {
-        // Volume and Update are transient: only a real surface becomes the menu's return target.
-        if (s is not (Surface.Menu or Surface.Volume or Surface.Update)) _beforeMenu = s;
+        // Volume, Update and Sync are transient: only a real surface becomes the menu's return target.
+        if (s is not (Surface.Menu or Surface.Volume or Surface.Update or Surface.Sync)) _beforeMenu = s;
         _surface = s;
         _scrollSpring.SetGoal(0f, snap: true);
         _leftAt = Environment.TickCount64;
     }
 
     /// <summary>DIP height the layered window has to expose for a surface. Everything fits the
-    /// standard <see cref="WinH"/> except Settings, whose body is 264 closed and
+    /// standard <see cref="WinH"/> except Settings, whose body is 404 closed and
     /// <see cref="IslandRenderer.SettingsHeightPx"/>(true) with the lyric-source list open.</summary>
     internal static double WindowHeightDipFor(Surface surface, bool lyricsSourceExpanded) =>
         surface == Surface.Settings ? IslandRenderer.SettingsHeightPx(lyricsSourceExpanded) : WinH;
@@ -1451,13 +1703,21 @@ internal static class SkiaMode
         var t = await Smtc.GetCurrentTrackAsync();
         if (t == null)
         {
+            // No session to follow. In any-player mode there is simply nothing playing; in
+            // Spotify-only mode the pill only points at "Spotify isn't running" when the
+            // desktop process is actually absent (an idle Spotify with no SMTC session yet
+            // is just waiting).
+            lock (Gate)
+                _noPlayer = Settings.Current.MediaSource != MediaSource.Spotify || !SpotifyLocator.IsRunning();
             ResetTrackState();
             _capture?.Stop();
             _capture = null;
             _capturePid = 0;
+            _window.UpdateTrayTip($"Float Island {UpdateService.CurrentLabel} - {Strings.T("left click to show")}");
             return;
         }
 
+        lock (Gate) _noPlayer = false;
         string? key = string.IsNullOrWhiteSpace(t.ThumbnailCacheKey)
             ? (t.HasTrack ? $"{t.SourceAppId}|{t.Title}|{t.Artist}" : null)
             : t.ThumbnailCacheKey;
@@ -1541,7 +1801,9 @@ internal static class SkiaMode
             catch (Exception ex) { Log.Debug("[skia] cover load: " + ex.Message); }
         }
 
-        if (t.Status == 2) EnsureCapture();
+        // The loopback capture taps the Spotify process tree only; a non-Spotify session in
+        // any-player mode reads metadata fine but has no visualizer/beat source of its own.
+        if (t.Status == 2 && t.IsSpotify) EnsureCapture();
         else
         {
             _capture?.Stop();
@@ -1554,7 +1816,7 @@ internal static class SkiaMode
             // user what is playing without needing the island on screen.
             _window.UpdateTrayTip(t.HasTrack
                 ? $"{t.Title} \u2014 {t.Artist} \u00b7 Float Island {UpdateService.CurrentLabel}"
-                : $"Float Island {UpdateService.CurrentLabel} - left click to show");
+                : $"Float Island {UpdateService.CurrentLabel} - {Strings.T("left click to show")}");
 
         // Fire-and-forget: the metadata publish above is already complete, so a slow or
         // offline provider can no longer hold RefreshGate and stall the next track's skip.
@@ -1855,6 +2117,7 @@ internal static class SkiaMode
     public static void Shot()
     {
         var fontDir = Path.Combine(AppContext.BaseDirectory, "Assets", "Fonts");
+        Strings.Configure(UiLanguage.English);
         using var r = new IslandRenderer(fontDir);
         var dir = Path.Combine(AppContext.BaseDirectory, "shots");
         Directory.CreateDirectory(dir);
@@ -1942,6 +2205,19 @@ internal static class SkiaMode
         ShotOne(r, dir, WinW, WinH, s, Surface.Collapsed, "collapsed-long", f);
         f.Line = pillLine;
 
+        // no-player states: the collapsed pill itself carries the action (Open Spotify or Retry),
+        // and the click path branches on f.NoPlayer instead of opening Music.
+        f.NoPlayer = true;
+        f.MediaSource = MediaSource.Spotify;
+        f.Line = IslandRenderer.NoPlayerLabel(MediaSource.Spotify);
+        ShotOne(r, dir, WinW, WinH, s, Surface.Collapsed, "collapsed-noplayer", f);
+        f.MediaSource = MediaSource.AnyPlayer;
+        f.Line = IslandRenderer.NoPlayerLabel(MediaSource.AnyPlayer);
+        ShotOne(r, dir, WinW, WinH, s, Surface.Collapsed, "collapsed-noplayer-any", f);
+        f.NoPlayer = false;
+        f.MediaSource = MediaSource.Spotify;
+        f.Line = pillLine;
+
         f.Karaoke = 0.72f;
         f.WordKaraoke = 0.72f;
         f.LineGlow = 0.75f;
@@ -1954,6 +2230,10 @@ internal static class SkiaMode
         f.VisualizerStyle = VisualizerStyle.Bars;
         ShotOne(r, dir, WinW, WinH, s, Surface.Lyrics, "lyrics", f);
         ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu", f);
+        // the same menu in Indonesian: menu rows stay canonical English in state, translated at draw
+        Strings.Configure(UiLanguage.Indonesian);
+        ShotOne(r, dir, WinW, WinH, s, Surface.Menu, "menu-id", f);
+        Strings.Configure(UiLanguage.English);
         f.Volume = 0.62f;
         ShotOne(r, dir, WinW, WinH, s, Surface.Volume, "volume", f);
 
@@ -1965,6 +2245,13 @@ internal static class SkiaMode
         ShotOne(r, dir, WinW, WinH, s, Surface.Update, "update-indeterminate", f);
         f.UpdateLabel = "";
 
+        // transient lyric-sync OSD (Shift+wheel nudge): positive and negative offsets
+        f.SyncOffsetMs = 300;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Sync, "sync", f);
+        f.SyncOffsetMs = -250;
+        ShotOne(r, dir, WinW, WinH, s, Surface.Sync, "sync-minus", f);
+        f.SyncOffsetMs = 0;
+
         // settings surface - the body is taller than the standard 240 DIP window, so each shot is
         // taken at the height the window is grown to (see SkiaMode.FitWindowHeight); proving the
         // open lyric-source list renders means capturing it at its own height, not a clipped one.
@@ -1973,6 +2260,11 @@ internal static class SkiaMode
         f.Accent = AccentMode.Green;
         f.AccentOverride = IslandRenderer.AccentColorFor(AccentMode.Green);
         f.VisualizerStyle = VisualizerStyle.Dots;
+        f.Language = UiLanguage.English;
+        f.MediaSource = MediaSource.Spotify;
+        f.HotkeyModifier = HotkeyModifier.CtrlAlt;
+        f.Anchor = IslandAnchor.Center;
+        f.HorizontalOffset = 0;
         ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx()), s, Surface.Settings, "settings", f);
         f.LyricsSourceExpanded = true;
         f.LyricsSource = LyricsSource.Ttml;
@@ -1981,6 +2273,22 @@ internal static class SkiaMode
         f.LyricsSourceExpanded = false;
         f.VisualizerStyle = VisualizerStyle.Bars;
         f.AccentOverride = null;
+
+        // localized Settings body: the longer Indonesian rows must still fit the 316-DIP body
+        // and every row keeps its hit rect inside the closed 404-DIP canvas.
+        Strings.Configure(UiLanguage.Indonesian);
+        f.Language = UiLanguage.Indonesian;
+        f.MediaSource = MediaSource.AnyPlayer;
+        f.HotkeyModifier = HotkeyModifier.CtrlShift;
+        f.Anchor = IslandAnchor.Right;
+        f.HorizontalOffset = 20;
+        ShotOne(r, dir, WinW, (int)Math.Ceiling(IslandRenderer.SettingsHeightPx()), s, Surface.Settings, "settings-id", f);
+        Strings.Configure(UiLanguage.English);
+        f.Language = UiLanguage.English;
+        f.MediaSource = MediaSource.Spotify;
+        f.HotkeyModifier = HotkeyModifier.CtrlAlt;
+        f.Anchor = IslandAnchor.Center;
+        f.HorizontalOffset = 0;
 
         // proof that the body colour follows the cover
         ProofTint(r, dir, s, f, new SKColor(0x2E, 0x7D, 0x32), "green");
@@ -2187,16 +2495,18 @@ internal static class SkiaMode
     {
         f.Surface = surf;
         int w = (int)(wDip * s), h = (int)(hDip * s);
-        float bodyW = surf switch { Surface.Collapsed => r.CollapsedWidthPx(f.Line, s), Surface.Music => 432 * s, Surface.Lyrics => 576 * s, Surface.Volume => 236 * s, Surface.Update => 300 * s, _ => 316 * s };
+        float bodyW = surf switch { Surface.Collapsed => r.CollapsedWidthPx(f.Line, s), Surface.Music => 432 * s, Surface.Lyrics => 576 * s, Surface.Volume => 236 * s, Surface.Sync => 300 * s, Surface.Update => 300 * s, _ => 316 * s };
         float bodyH = surf == Surface.Collapsed ? 36 * s
             : surf == Surface.Menu ? IslandRenderer.MenuHeightPx(f.MenuLabels.Length) * s
             : surf == Surface.Settings ? IslandRenderer.SettingsHeightPx(f.LyricsSourceExpanded) * s
             : surf == Surface.Volume ? 44 * s
+            : surf == Surface.Sync ? 44 * s
             : surf == Surface.Update ? 72 * s : 176 * s;
         float rb = surf == Surface.Collapsed ? 18 * s : surf == Surface.Menu ? 26 * s
             : surf == Surface.Settings ? 28 * s : surf == Surface.Volume ? 22 * s
+            : surf == Surface.Sync ? 22 * s
             : surf == Surface.Update ? 24 * s : 32 * s;
-        float flare = surf == Surface.Collapsed || surf == Surface.Volume ? 16 * s
+        float flare = surf == Surface.Collapsed || surf == Surface.Volume || surf == Surface.Sync ? 16 * s
             : surf == Surface.Update ? 22 * s : 28 * s;
 
         var info = new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Premul);
@@ -2242,6 +2552,12 @@ internal static class SkiaMode
         for (int i = 0; i < hit.MenuRows.Length; i++) yield return ($"menu row {i}", hit.MenuRows[i]);
         yield return ("scale slider", hit.SettingsScale);
         yield return ("opacity slider", hit.SettingsOpacity);
+        yield return ("language", hit.SettingsLanguage);
+        yield return ("player source", hit.SettingsMediaSource);
+        yield return ("anchor", hit.SettingsAnchor);
+        yield return ("anchor -", hit.SettingsAnchorMinus);
+        yield return ("anchor +", hit.SettingsAnchorPlus);
+        yield return ("hotkeys", hit.SettingsHotkeys);
         yield return ("visualizer", hit.SettingsVisualizer);
         yield return ("lyrics source", hit.SettingsLyricsSource);
         yield return ("monitor -", hit.SettingsMonMinus);

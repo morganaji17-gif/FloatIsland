@@ -73,4 +73,30 @@ internal static class IslandTiming
             VisualizerStyle.Dots => VisualizerStyle.Pulse,
             _ => VisualizerStyle.Bars,
         };
+
+    /// <summary>Shift+wheel timing nudge: one notch = 100 ms, scaled by whole notches.</summary>
+    public const int WheelNudgeStepMs = 100;
+
+    public static int WheelNudgeMs(int delta)
+    {
+        if (delta == 0) return 0;
+        int notches = Math.Max(1, (int)Math.Round(Math.Abs(delta) / 120.0));
+        return Math.Sign(delta) * WheelNudgeStepMs * notches;
+    }
+
+    /// <summary>Applies one timing step to a stored offset, clamped to the same ±5 s window
+    /// the settings normalization enforces.</summary>
+    public static int NudgeOffset(int currentMs, int stepMs, int maxMs = MaxOffsetMs) =>
+        Math.Clamp(currentMs + stepMs, -maxMs, maxMs);
+
+    /// <summary>Next value in an enum's declared order, wrapping at the end. The Settings
+    /// choice pills (language, player source, anchor, hotkey modifier) cycle on this, so the
+    /// enum declaration order is the user-visible cycle.</summary>
+    public static T NextEnum<T>(T current) where T : struct, Enum
+    {
+        var values = (T[])Enum.GetValues(typeof(T));
+        if (values.Length == 0) return current;
+        int index = Array.IndexOf(values, current);
+        return values[(index + 1) % values.Length];
+    }
 }

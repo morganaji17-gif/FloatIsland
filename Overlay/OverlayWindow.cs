@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using FloatIsland.Models;
 using FloatIsland.Services;
 
 namespace FloatIsland.Overlay;
@@ -21,6 +22,26 @@ internal sealed class OverlayWindow : IDisposable
     /// <summary>DIP the island hangs below the top of the monitor. 0 = flush with the top edge.</summary>
     public int VerticalOffsetDip { get; set; }
 
+    /// <summary>Horizontal anchor on the monitor's work area.</summary>
+    public IslandAnchor Anchor { get; set; } = IslandAnchor.Center;
+
+    /// <summary>DIP shift from the anchor, negative = left, positive = right.</summary>
+    public int HorizontalOffsetDip { get; set; }
+
+    /// <summary>Pure placement maths for the horizontal anchor: centre/left/right over the
+    /// work area plus a signed DIP offset, clamped so the window stays on the work area.</summary>
+    internal static int AnchorX(int workLeft, int workRight, int width, IslandAnchor anchor, int offsetPx)
+    {
+        int baseX = anchor switch
+        {
+            IslandAnchor.Left => workLeft,
+            IslandAnchor.Right => workRight - width,
+            _ => workLeft + (workRight - workLeft - width) / 2,
+        };
+        int max = Math.Max(workLeft, workRight - width);
+        return Math.Clamp(baseX + offsetPx, workLeft, max);
+    }
+
     /// <summary>Called on every timer tick. Return true when a new frame was drawn
     /// (false skips the composited blit).</summary>
     public Func<bool>? OnFrame;
@@ -35,8 +56,9 @@ internal sealed class OverlayWindow : IDisposable
     public Action<int, int>? OnMouseMove;
     public Action? OnMouseLeave;
     /// <summary>Vertical wheel over the interactive body; receives the signed wheel delta
-    /// (multiples of 120 per notch). Raised only when the pointer hit-tests onto the body.</summary>
-    public Action<int>? OnWheel;
+    /// (multiples of 120 per notch) and whether Shift was held (lyric timing nudge). Raised
+    /// only when the pointer hit-tests onto the body.</summary>
+    public Action<int, bool>? OnWheel;
     /// <summary>Raised when a second launch (or another process) asks this island to show.</summary>
     public Action? OnShowRequested;
 
@@ -48,16 +70,22 @@ internal sealed class OverlayWindow : IDisposable
     public Action<int>? OnHotkey;
 
     // ---- global hotkeys
-    public const int HkPlayPause = 0x5101, HkNext = 0x5102, HkPrev = 0x5103;
-    public const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_NOREPEAT = 0x4000;
-    public const uint VK_SPACE = 0x20, VK_LEFT = 0x25, VK_RIGHT = 0x27;
+    public const int HkPlayPause = 0x5101, HkNext = 0x5102, HkPrev = 0x5103, HkToggle = 0x5104;
+    public const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004, MOD_NOREPEAT = 0x4000;
+    public const uint VK_SPACE = 0x20, VK_LEFT = 0x25, VK_RIGHT = 0x27, VK_I = 0x49;
+    private const int VK_SHIFT = 0x10;
 
     public bool RegisterHotkey(int id, uint mods, uint vk) => Handle != IntPtr.Zero && RegisterHotKey(Handle, id, mods, vk);
+
+    /// <summary>Win32 modifier word for a configured hotkey modifier pair.</summary>
+    internal static uint ModifiersFor(HotkeyModifier modifier) => modifier == HotkeyModifier.CtrlShift
+        ? MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+        : MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
 
     public static void UnregisterHotkeys(IntPtr handle)
     {
         if (handle == IntPtr.Zero) return;
-        for (int id = HkPlayPause; id <= HkPrev; id++) UnregisterHotKey(handle, id);
+        for (int id = HkPlayPause; id <= HkToggle; id++) UnregisterHotKey(handle, id);
     }
 
     /// <summary>True when the foreground window covers its whole monitor (a game or a
@@ -215,8 +243,11 @@ internal sealed class OverlayWindow : IDisposable
     private const uint MF_STRING = 0, MF_SEPARATOR = 0x800, MF_CHECKED = 8, MF_GRAYED = 1;
     private const uint TPM_RIGHTBUTTON = 2, TPM_RETURNCMD = 0x100, TPM_NONOTIFY = 0x80;
 
-    /// <summary>One row in the tray context menu. A <see cref="Separator"/> row ignores its text.</summary>
-    public readonly record struct TrayItem(string Text, bool Checked = false, bool Enabled = true, bool Separator = false);
+    /// <summary>One row in the tray context menu. A <see cref="Separator"/> row ignores its text.
+    /// <see cref="Command"/> is the stable English command key used for dispatch; <see cref="Text"/>
+    /// is the localized display label.</summary>
+    public readonly record struct TrayItem(string Text, bool Checked = false, bool Enabled = true,
+        bool Separator = false, string? Command = null);
 
     /// <summary>Queried on every right-click, so the menu can show live state (the startup
     /// flag, a pending update) without this window knowing anything about them.</summary>
@@ -430,15 +461,16 @@ internal sealed class OverlayWindow : IDisposable
         var mi = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
         GetMonitorInfo(mon, ref mi);
 
-        // Centre over the usable width (work area) so a side/top taskbar can't make it look
-        // off-centre; the panel still hangs from the very top of the monitor.
+        // Horizontally positioned over the usable width (work area) by anchor + offset, so a
+        // side/top taskbar can't make it look off-centre; the panel still hangs from the very
+        // top of the monitor.
         int wl = mi.rcWork.Left, wr = mi.rcWork.Right;
         int ww = wr - wl;
-        int x = wl + (ww - Width) / 2;
+        int x = AnchorX(wl, wr, Width, Anchor, (int)Math.Round(HorizontalOffsetDip * Scale));
         int top = mi.rcMonitor.Top + (int)Math.Round(VerticalOffsetDip * Scale);
 
         SetWindowPos(Handle, IntPtr.Zero, x, top, Width, Height, 0x0040 /*SWP_SHOWWINDOW*/);
-        Log.Info($"[skia] place win={Width}x{Height} monitor={mi.rcMonitor.Right - mi.rcMonitor.Left}@({mi.rcMonitor.Left},{mi.rcMonitor.Top}) work={ww}@({wl}) x={x} centre={x + Width / 2} scale={Scale:F2}");
+        Log.Info($"[skia] place win={Width}x{Height} monitor={mi.rcMonitor.Right - mi.rcMonitor.Left}@({mi.rcMonitor.Left},{mi.rcMonitor.Top}) work={ww}@({wl}) anchor={Anchor} hoff={HorizontalOffsetDip} x={x} centre={x + Width / 2} scale={Scale:F2}");
     }
 
     /// <summary>Moves the island to whichever monitor the pointer is on (only when it changes).</summary>
@@ -608,7 +640,8 @@ internal sealed class OverlayWindow : IDisposable
                     int sx = (short)(lp & 0xFFFF), sy = (short)((lp >> 16) & 0xFFFF);
                     GetWindowRect(hWnd, out var wr);
                     bool hit = self.HitTest?.Invoke(sx - wr.Left, sy - wr.Top) ?? false;
-                    if (hit && delta != 0) self.OnWheel?.Invoke(delta);
+                    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    if (hit && delta != 0) self.OnWheel?.Invoke(delta, shift);
                     return IntPtr.Zero;
                 }
                 case WM_SETCURSOR:
@@ -748,6 +781,7 @@ internal sealed class OverlayWindow : IDisposable
     [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
     [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO mi);
     [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
+    [DllImport("user32.dll")] private static extern short GetKeyState(int vKey);
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", SetLastError = true)]
     private static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);

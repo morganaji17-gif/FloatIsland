@@ -5,7 +5,7 @@ using FloatIsland.Services;
 
 namespace FloatIsland.Overlay;
 
-internal enum Surface { Collapsed, Music, Lyrics, Menu, Volume, Settings, Update }
+internal enum Surface { Collapsed, Music, Lyrics, Menu, Volume, Settings, Update, Sync }
 internal enum IconKind { Prev, Next, Lyrics }
 
 internal sealed class IslandFrame
@@ -92,6 +92,14 @@ internal sealed class IslandFrame
     public int MonitorIndex = -1;
     public int MonitorCount = 1;
     public AccentMode Accent = AccentMode.Album;
+    public UiLanguage Language = UiLanguage.System;
+    public MediaSource MediaSource = MediaSource.Spotify;
+    public HotkeyModifier HotkeyModifier = HotkeyModifier.CtrlAlt;
+    public IslandAnchor Anchor = IslandAnchor.Center;
+    public int HorizontalOffset;
+    public bool NoPlayer;
+    /// <summary>Lyric timing offset shown on the transient Sync OSD surface.</summary>
+    public int SyncOffsetMs;
 }
 
 internal struct IslandMorph
@@ -109,6 +117,8 @@ internal sealed class IslandLayout
     // Settings surface: the two sliders expose a generous hit area (visual track is thin).
     public SKRect SettingsScale, SettingsOpacity, SettingsMonMinus, SettingsMonPlus, SettingsBack;
     public SKRect SettingsLyricsSource, SettingsVisualizer;
+    public SKRect SettingsLanguage, SettingsMediaSource, SettingsHotkeys;
+    public SKRect SettingsAnchor, SettingsAnchorMinus, SettingsAnchorPlus;
     public SKRect[] SettingsLyricsOptions = Array.Empty<SKRect>();
     public bool SettingsLyricsExpanded;
     public SKRect[] SettingsSwatches = Array.Empty<SKRect>();
@@ -193,6 +203,7 @@ internal sealed class IslandRenderer : IDisposable
             case Surface.Volume: DrawVolume(c, w, s, f, hit); break;
             case Surface.Settings: DrawSettings(c, w, s, f, hit); break;
             case Surface.Update: DrawUpdate(c, w, s, f, hit); break;
+            case Surface.Sync: DrawSync(c, w, s, f, hit); break;
             default: DrawCollapsed(c, w, s, f, hit); break;
         }
         c.Restore();
@@ -391,7 +402,7 @@ internal sealed class IslandRenderer : IDisposable
             var status = P(_semi, 12.5f * s, new SKColor(255, 255, 255, 195));
             string message = string.IsNullOrWhiteSpace(f.LyricsStatus)
                 ? LyricsPresentation.StatusText(f.LyricsKind, f.LyricsLoading) : f.LyricsStatus;
-            c.DrawText(Clip(string.IsNullOrWhiteSpace(message) ? "No lyrics found" : message, status, lw), lx, Baseline(status, midY), status);
+            c.DrawText(Clip(string.IsNullOrWhiteSpace(message) ? Strings.T("No lyrics found") : message, status, lw), lx, Baseline(status, midY), status);
         }
 
         if (hasSyncedLines)
@@ -531,6 +542,7 @@ internal sealed class IslandRenderer : IDisposable
             else if (text.Equals("Lyrics sync", StringComparison.Ordinal)) { sync = true; }
             else if (raw.EndsWith(": On", StringComparison.Ordinal)) { text = raw[..^4]; toggle = true; on = true; }
             else if (raw.EndsWith(": Off", StringComparison.Ordinal)) { text = raw[..^5]; toggle = true; }
+            string shown = Strings.T(text);
 
             float y = rowsTop + i * rowH;
             var row = new SKRect(xl + pad, y, xr - pad, y + rowH);
@@ -557,7 +569,7 @@ internal sealed class IslandRenderer : IDisposable
             DrawMenuIcon(c, MenuIconFor(text), row.Left + 15 * s, row.MidY, 15 * s, iconColor, s);
 
             label.Color = hot ? White : new SKColor(255, 255, 255, 235);
-            c.DrawText(text, row.Left + 32 * s, Baseline(label, row.MidY), label);
+            c.DrawText(shown, row.Left + 32 * s, Baseline(label, row.MidY), label);
 
             if (toggle)
             {
@@ -570,8 +582,8 @@ internal sealed class IslandRenderer : IDisposable
             else if (right != null)
             {
                 float maxW = row.Width * 0.42f;
-                string shown = Clip(right, value, maxW);
-                c.DrawText(shown, row.Right - 8 * s - value.MeasureText(shown), Baseline(value, row.MidY), value);
+                string shownRight = Clip(right, value, maxW);
+                c.DrawText(shownRight, row.Right - 8 * s - value.MeasureText(shownRight), Baseline(value, row.MidY), value);
             }
             else if (text.Equals("Music", StringComparison.Ordinal) || text.Equals("Lyrics", StringComparison.Ordinal)
                   || text.Equals("Settings", StringComparison.Ordinal))
@@ -629,7 +641,7 @@ internal sealed class IslandRenderer : IDisposable
         Progress(c, bx0, cy, bx1 - bx0, s, Math.Clamp(f.Volume, 0, 1), AccentOf(f), f.TintAmount > 0.05f ? f.TintAmount : 0.6f);
 
         var pct = P(_semi, 12 * s, White);
-        string label = f.VolumeMuted ? "Mute" : $"{Math.Round(f.Volume * 100)}%";
+        string label = f.VolumeMuted ? Strings.T("Mute") : $"{Math.Round(f.Volume * 100)}%";
         c.DrawText(label, bx1 + 14 * s, Baseline(pct, cy), pct);
     }
 
@@ -659,7 +671,7 @@ internal sealed class IslandRenderer : IDisposable
         }
 
         var label = P(_semi, 12.5f * s, White);
-        string title = string.IsNullOrWhiteSpace(f.UpdateLabel) ? "Downloading update\u2026" : f.UpdateLabel;
+        string title = string.IsNullOrWhiteSpace(f.UpdateLabel) ? Strings.T("Downloading update…") : f.UpdateLabel;
         bool determinate = f.UpdateProgress >= 0f;
         var pct = P(_semi, 12.5f * s, new SKColor(255, 255, 255, 210));
         string pctText = determinate ? $"{(int)Math.Round(Math.Clamp(f.UpdateProgress, 0f, 1f) * 100)}%" : "";
@@ -696,6 +708,28 @@ internal sealed class IslandRenderer : IDisposable
         }
     }
 
+    // ---- SYNC (300x44): transient OSD for the Shift+wheel lyric timing nudge
+    private void DrawSync(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
+    {
+        float bodyW = 300 * s, H = 44 * s;
+        float cx = w / 2f, xl = cx - bodyW / 2f, xr = cx + bodyW / 2f;
+        hit.Collapse = new SKRect(xl, 0, xr, H);
+        float cy = H / 2f;
+
+        float iconX = xl + 27 * s;
+        var accent = AccentOf(f);
+        using (var badge = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x14) })
+            c.DrawCircle(iconX, cy, 13 * s, badge);
+        DrawMenuIcon(c, MenuIcon.Sync, iconX, cy, 15 * s, accent, s);
+
+        var label = P(_semi, 12.5f * s, new SKColor(255, 255, 255, 225));
+        c.DrawText(Strings.T("Lyrics sync"), xl + 49 * s, Baseline(label, cy), label);
+
+        var val = P(_bold, 12.5f * s, White);
+        string text = SyncOsdText(f.SyncOffsetMs);
+        c.DrawText(text, xr - 16 * s - val.MeasureText(text), Baseline(val, cy), val);
+    }
+
     /// <summary>How far the monitor stepper and the Back row drop when the 5-row lyric-source list
     /// is open. The list is 5 x 22 DIP and sits between the lyrics row and the stepper, so the
     /// stepper offset and the body height move by the same amount - <see cref="SettingsHeightPx"/>
@@ -703,11 +737,12 @@ internal sealed class IslandRenderer : IDisposable
     internal const float SettingsSourceListShift = 128f;
 
     /// <summary>Settings body height (in DIP): title + version pill, two slider rows, the accent
-    /// strip, the visualizer row, the lyrics row, the monitor stepper, and Back. The closed body
-    /// is 292; opening the source list pushes everything below the lyrics row down by
-    /// <see cref="SettingsSourceListShift"/>, so the body has to grow with it.</summary>
+    /// strip, the language / player-source / position / hotkeys rows, the visualizer row, the
+    /// lyrics row, the monitor stepper, and Back. The closed body is 404; opening the source list
+    /// pushes everything below the lyrics row down by <see cref="SettingsSourceListShift"/>, so
+    /// the body has to grow with it.</summary>
     public static float SettingsHeightPx(bool lyricsSourceExpanded = false)
-        => 292f + (lyricsSourceExpanded ? SettingsSourceListShift : 0f);
+        => 404f + (lyricsSourceExpanded ? SettingsSourceListShift : 0f);
 
     // ---- SETTINGS (316 x SettingsHeightPx)
     private void DrawSettings(SKCanvas c, int w, float s, IslandFrame f, IslandLayout hit)
@@ -721,7 +756,7 @@ internal sealed class IslandRenderer : IDisposable
         float ix0 = xl + pad, ix1 = xr - pad;
 
         var title = P(_bold, 13 * s, White);
-        c.DrawText("Settings", ix0, pad + 12 * s, title);
+        c.DrawText(Strings.T("Settings"), ix0, pad + 12 * s, title);
 
         var ver = P(_semi, 9 * s, new SKColor(255, 255, 255, 145));
         string vt = VersionLabel();
@@ -739,14 +774,14 @@ internal sealed class IslandRenderer : IDisposable
         var accent = AccentOf(f);
 
         float y = divY + 10 * s;
-        y = SliderRow(c, "Scale", $"{f.UiScale:0.00}\u00d7", ix0, ix1, y, s,
+        y = SliderRow(c, Strings.T("Scale"), $"{f.UiScale:0.00}\u00d7", ix0, ix1, y, s,
             (float)((f.UiScale - 0.8) / 0.6), accent, hit, true);
-        y = SliderRow(c, "Opacity", $"{Math.Round(f.Opacity * 100)}%", ix0, ix1, y, s,
+        y = SliderRow(c, Strings.T("Opacity"), $"{Math.Round(f.Opacity * 100)}%", ix0, ix1, y, s,
             (float)((f.Opacity - 0.4) / 0.6), accent, hit, false);
 
         // accent swatches: Album follows the cover, the rest are fixed themes
         float sy = y + 2 * s;
-        c.DrawText("Accent", ix0, Baseline(label, sy + 9 * s), label);
+        c.DrawText(Strings.T("Accent"), ix0, Baseline(label, sy + 9 * s), label);
         var modes = (AccentMode[])Enum.GetValues(typeof(AccentMode));
         float sw = 15 * s, gap = 7 * s;
         float sx0 = ix1 - (modes.Length * sw + (modes.Length - 1) * gap);
@@ -775,11 +810,51 @@ internal sealed class IslandRenderer : IDisposable
                     c.DrawCircle(scx, scy, sw / 2f + 2.5f * s, sel);
         }
 
+        // language / player source / position / hotkeys: four 28-DIP rows between the accent
+        // swatches and the visualizer row. Fixed step keeps the body height arithmetic (404 closed)
+        // and moves everything below uniformly.
+        float rowY = sy + 30 * s;
+        const float rowStep = 28f;
+        var pick = P(_med, 11 * s, new SKColor(255, 255, 255, 235));
+
+        hit.SettingsLanguage = ChoiceRow(c, ix0, ix1, rowY, s, label, pick,
+            Strings.T("Language"), Strings.T(LanguageLabel(f.Language)));
+        rowY += rowStep * s;
+
+        hit.SettingsMediaSource = ChoiceRow(c, ix0, ix1, rowY, s, label, pick,
+            Strings.T("Player source"), Strings.T(MediaSourceLabel(f.MediaSource)));
+        rowY += rowStep * s;
+
+        // Position: anchor pill cycles Center/Left/Right; the -/+ chips left of it nudge
+        // HorizontalOffset in 20-DIP steps (SettingsManager clamps to ±400).
+        float pcy = rowY + 9 * s;
+        c.DrawText(Strings.T("Position"), ix0, Baseline(label, pcy), label);
+        var anchorPill = new SKRect(ix1 - 104 * s, rowY - 2 * s, ix1, rowY + 20 * s);
+        hit.SettingsAnchor = anchorPill;
+        using (var abg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x12) })
+            c.DrawRoundRect(anchorPill, 6 * s, 6 * s, abg);
+        string anchorText = Strings.T(AnchorLabel(f.Anchor));
+        c.DrawText(anchorText, anchorPill.MidX - pick.MeasureText(anchorText) / 2f,
+            Baseline(pick, anchorPill.MidY), pick);
+        float plusX = anchorPill.Left - 15 * s, minusX = anchorPill.Left - 41 * s;
+        SmallStep(c, minusX, pcy, 8 * s, false, s, false);
+        SmallStep(c, plusX, pcy, 8 * s, true, s, false);
+        hit.SettingsAnchorMinus = new SKRect(minusX - 12 * s, pcy - 12 * s, minusX + 12 * s, pcy + 12 * s);
+        hit.SettingsAnchorPlus = new SKRect(plusX - 12 * s, pcy - 12 * s, plusX + 12 * s, pcy + 12 * s);
+        var offVal = P(_semi, 11 * s, f.HorizontalOffset == 0 ? Faint : White);
+        string offText = OffsetDipLabel(f.HorizontalOffset);
+        c.DrawText(offText, minusX - 12 * s - offVal.MeasureText(offText), Baseline(offVal, pcy), offVal);
+        rowY += rowStep * s;
+
+        hit.SettingsHotkeys = ChoiceRow(c, ix0, ix1, rowY, s, label, pick,
+            Strings.T("Hotkeys"), Strings.T(HotkeyModifierLabel(f.HotkeyModifier)));
+        rowY += rowStep * s;
+
         // visualizer style selector (cycles Bars -> Dots -> Pulse on click)
-        float visualizerY = sy + 30 * s;
-        c.DrawText("Visualizer", ix0, Baseline(label, visualizerY + 9 * s), label);
+        float visualizerY = rowY;
+        c.DrawText(Strings.T("Visualizer"), ix0, Baseline(label, visualizerY + 9 * s), label);
         var styleValue = P(_med, 11 * s, new SKColor(255, 255, 255, 235));
-        string styleText = VisualizerStyleLabel(f.VisualizerStyle);
+        string styleText = Strings.T(VisualizerStyleLabel(f.VisualizerStyle));
         float styleWidth = 110 * s;
         var styleRect = new SKRect(ix1 - styleWidth, visualizerY - 2 * s, ix1, visualizerY + 20 * s);
         hit.SettingsVisualizer = styleRect;
@@ -789,9 +864,9 @@ internal sealed class IslandRenderer : IDisposable
 
         // lyrics source selector
         float sourceY = visualizerY + 28 * s;
-        c.DrawText("Lyrics", ix0, Baseline(label, sourceY + 8 * s), label);
+        c.DrawText(Strings.T("Lyrics"), ix0, Baseline(label, sourceY + 8 * s), label);
         var sourceValue = P(_med, 11 * s, Faint);
-        string sourceText = LyricsSourceLabel(f.LyricsSource);
+        string sourceText = Strings.T(LyricsSourceLabel(f.LyricsSource));
         float sourceWidth = 110 * s;
         var sourceRect = new SKRect(ix1 - sourceWidth, sourceY - 2 * s, ix1, sourceY + 20 * s);
         hit.SettingsLyricsSource = sourceRect;
@@ -819,7 +894,7 @@ internal sealed class IslandRenderer : IDisposable
                     using (var selected = new SKPaint { IsAntialias = true, Color = accent.WithAlpha(65) })
                         c.DrawRoundRect(option, 5 * s, 5 * s, selected);
                 var optionText = P(_med, 10.5f * s, sources[i] == f.LyricsSource ? White : Faint);
-                c.DrawText(LyricsSourceLabel(sources[i]), option.Left + 8 * s, Baseline(optionText, option.MidY), optionText);
+                c.DrawText(Strings.T(LyricsSourceLabel(sources[i])), option.Left + 8 * s, Baseline(optionText, option.MidY), optionText);
             }
         }
         else hit.SettingsLyricsOptions = Array.Empty<SKRect>();
@@ -827,15 +902,15 @@ internal sealed class IslandRenderer : IDisposable
         // monitor stepper - drops clear of the option list when it is open (5 rows of 22)
         float my = sourceY + (f.LyricsSourceExpanded ? 30 + SettingsSourceListShift : 30) * s;
         float mcy = my + 8 * s;
-        c.DrawText("Monitor", ix0, Baseline(label, mcy), label);
-        float plusX = ix1 - 10 * s, minusX = ix1 - 96 * s;
-        SmallStep(c, minusX, mcy, 8 * s, false, s, false);
-        SmallStep(c, plusX, mcy, 8 * s, true, s, false);
-        hit.SettingsMonMinus = new SKRect(minusX - 12 * s, mcy - 12 * s, minusX + 12 * s, mcy + 12 * s);
-        hit.SettingsMonPlus = new SKRect(plusX - 12 * s, mcy - 12 * s, plusX + 12 * s, mcy + 12 * s);
+        c.DrawText(Strings.T("Monitor"), ix0, Baseline(label, mcy), label);
+        float monPlusX = ix1 - 10 * s, monMinusX = ix1 - 96 * s;
+        SmallStep(c, monMinusX, mcy, 8 * s, false, s, false);
+        SmallStep(c, monPlusX, mcy, 8 * s, true, s, false);
+        hit.SettingsMonMinus = new SKRect(monMinusX - 12 * s, mcy - 12 * s, monMinusX + 12 * s, mcy + 12 * s);
+        hit.SettingsMonPlus = new SKRect(monPlusX - 12 * s, mcy - 12 * s, monPlusX + 12 * s, mcy + 12 * s);
         var monVal = P(_semi, 11.5f * s, f.MonitorIndex < 0 ? Faint : White);
-        string mt = f.MonitorIndex < 0 ? "Follow pointer" : $"{f.MonitorIndex + 1} / {f.MonitorCount}";
-        c.DrawText(mt, (minusX + plusX) / 2f - monVal.MeasureText(mt) / 2f, Baseline(monVal, mcy), monVal);
+        string mt = f.MonitorIndex < 0 ? Strings.T("Follow pointer") : $"{f.MonitorIndex + 1} / {f.MonitorCount}";
+        c.DrawText(mt, (monMinusX + monPlusX) / 2f - monVal.MeasureText(mt) / 2f, Baseline(monVal, mcy), monVal);
 
         // Back
         float by = my + 30 * s;
@@ -854,7 +929,20 @@ internal sealed class IslandRenderer : IDisposable
             c.DrawLine(ax, ay, ax + 4 * s, ay + 4 * s, ch);
         }
         var backT = P(_semi, 11.5f * s, new SKColor(255, 255, 255, 220));
-        c.DrawText("Back", back.Left + 26 * s, Baseline(backT, back.MidY), backT);
+        c.DrawText(Strings.T("Back"), back.Left + 26 * s, Baseline(backT, back.MidY), backT);
+    }
+
+    /// <summary>One tappable settings row: label on the left, a 110-DIP choice pill on the right.
+    /// Returns the pill rect so the caller can register it for clicks.</summary>
+    private SKRect ChoiceRow(SKCanvas c, float ix0, float ix1, float y, float s, SKPaint label, SKPaint value,
+        string name, string valueText)
+    {
+        c.DrawText(name, ix0, Baseline(label, y + 9 * s), label);
+        var rect = new SKRect(ix1 - 110 * s, y - 2 * s, ix1, y + 20 * s);
+        using (var bg = new SKPaint { IsAntialias = true, Color = new SKColor(255, 255, 255, 0x12) })
+            c.DrawRoundRect(rect, 6 * s, 6 * s, bg);
+        c.DrawText(valueText, rect.Left + 8 * s, Baseline(value, rect.MidY), value);
+        return rect;
     }
 
     /// <summary>A label + value line over a draggable track; returns the y below it.</summary>
@@ -902,7 +990,7 @@ internal sealed class IslandRenderer : IDisposable
     private void DrawLyricsCredit(SKCanvas c, string credit, float x, float y, float maxWidth, float scale)
     {
         var paint = P(_med, 8.5f * scale, new SKColor(255, 255, 255, 145));
-        c.DrawText(Clip("Source: " + credit, paint, maxWidth), x, y, paint);
+        c.DrawText(Clip(Strings.T("Source: ") + credit, paint, maxWidth), x, y, paint);
     }
 
     internal static string LyricsStatusText(LyricsKind kind, bool loading) => LyricsPresentation.StatusText(kind, loading);
@@ -931,6 +1019,43 @@ internal sealed class IslandRenderer : IDisposable
         LyricsSource.None => "Off",
         _ => "Auto",
     };
+
+    internal static string LanguageLabel(UiLanguage language) => language switch
+    {
+        UiLanguage.English => "English",
+        UiLanguage.Indonesian => "Indonesian",
+        _ => "System",
+    };
+
+    internal static string MediaSourceLabel(MediaSource source) =>
+        source == MediaSource.AnyPlayer ? "Any player" : "Spotify only";
+
+    internal static string AnchorLabel(IslandAnchor anchor) => anchor switch
+    {
+        IslandAnchor.Left => "Left",
+        IslandAnchor.Right => "Right",
+        _ => "Center",
+    };
+
+    internal static string HotkeyModifierLabel(HotkeyModifier modifier) =>
+        modifier == HotkeyModifier.CtrlShift ? "Ctrl+Shift" : "Ctrl+Alt";
+
+    /// <summary>Collapsed-pill prefix when there is no media session at all: the actionable
+    /// prompt for the active source mode ("Open" launches Spotify, "Retry" re-probes SMTC).</summary>
+    internal static string NoPlayerLabel(MediaSource source) =>
+        source == MediaSource.AnyPlayer ? "No media player — Retry" : "Spotify isn't running — Open";
+
+    /// <summary>Collapsed-pill fallback while a session exists but carries no track metadata.</summary>
+    internal static string WaitingLabel(MediaSource source) =>
+        source == MediaSource.AnyPlayer ? "Waiting for a player…" : "Waiting for Spotify…";
+
+    /// <summary>Signed horizontal offset in DIP for the Position row (e.g. "+20 dip").</summary>
+    internal static string OffsetDipLabel(int dip) =>
+        dip == 0 ? "0 dip" : (dip > 0 ? "+" : "\u2212") + Math.Abs(dip) + " dip";
+
+    /// <summary>Signed millisecond offset for the transient Sync OSD ("+100 ms").</summary>
+    internal static string SyncOsdText(int ms) =>
+        ms == 0 ? "0 ms" : (ms > 0 ? "+" : "\u2212") + Math.Abs(ms) + " ms";
 
     private void DrawWrappedText(SKCanvas c, string text, float x, float y, float width, float height, float lineHeight, SKPaint paint)
     {

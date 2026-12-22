@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.2.23
+
+- **Indonesian UI + language choice.** Every surface, menu row, tray label and balloon now follows the Windows display language, with a **Language** row in Settings to force System / English / Indonesian. Only display labels are translated; the canonical English keys still drive parsing and click dispatch, so switching language never changes behaviour.
+- **Any player, not just Spotify.** A new **Player source** row in Settings switches between **Spotify only** and **Any player**: the SMTC manager now tracks any media session and follows the playing one (Spotify wins ties). When no player is active the collapsed pill shows its own action label, and its click tries to launch Spotify or retries discovery. Loopback visualizer capture stays Spotify-only.
+- **No-player pill actions.** The collapsed pill reports *Waiting for a player* / *No media player - Retry* in the active language, and the add-on surfaces (Music, Lyrics) no longer open onto an empty session from it.
+- **Tray diagnostics.** The tray menu gains **Open logs** (opens the log folder) and **Copy diagnostics** (copies version, OS, settings and the active session snapshot to the clipboard, with a balloon confirming).
+- **Show/hide toggle hotkey + modifier choice.** `Ctrl+Alt+I` (or `Ctrl+Shift+I`) toggles the island manually; the **Hotkeys** row in Settings cycles between Ctrl+Alt and Ctrl+Shift for the media and toggle combos. A failed hotkey registration now names the missing combo in a balloon instead of failing silently.
+- **Shift+wheel lyric timing nudge.** Hold Shift while scrolling over the island to nudge lyric timing by ±100 ms per notch (clamped to ±5 s) with a transient Sync OSD showing the resulting offset.
+- **Position controls.** Settings gains a position anchor pill (Center / Left / Right) and −/+ chips that shift the island by 20 DIP steps (clamped to ±400 DIP), applied over the monitor's work area.
+- **Peek on startup toggle.** The launch peek is now a setting (`peekOnStartup`, default on) exposed as a tray checkbox for a completely silent start.
+- **Pure helpers and self-tests.** `AnchorX`, `ModifiersFor`, `NextEnum`, `WheelNudgeMs`, `NudgeOffset`, `NudgeHorizontalOffset`, `Strings.Resolve`, `SMTCManager.SelectSessionIndex` and `SupportReport.Build` are covered by `--selftest`; new `--skia-shot` scenes (`collapsed-noplayer`, `collapsed-noplayer-any`, `sync`, `sync-minus`, `menu-id`, `settings-id`) cover the new surfaces and Indonesian labels.
+
 ## 2.2.22
 
 - **Scroll wheel + interactive Volume surface.** Scrolling over the island changes master volume by 4% per notch and peeks the Volume surface; the surface itself is now interactive - click the speaker badge to mute/unmute, click or drag the track to set volume, and the auto-dismiss timer resets on every change.

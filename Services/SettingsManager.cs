@@ -68,6 +68,14 @@ public sealed class SettingsManager
     }
 
     internal const int MaxTrackOffsets = 200;
+    internal const int MaxHorizontalOffsetDip = 400;
+    /// <summary>One −/+ chip tap in the Settings Position row shifts the island by 20 DIP.</summary>
+    internal const int HorizontalOffsetStepDip = 20;
+
+    /// <summary>Steps the horizontal offset by <paramref name="steps"/> × 20 DIP, clamped to
+    /// the same ±400 DIP window the settings normalization enforces.</summary>
+    internal static int NudgeHorizontalOffset(int currentDip, int steps) =>
+        Math.Clamp(currentDip + steps * HorizontalOffsetStepDip, -MaxHorizontalOffsetDip, MaxHorizontalOffsetDip);
 
     internal static void NormalizeForTest(AppSettings settings) => Normalize(settings);
 
@@ -81,6 +89,11 @@ public sealed class SettingsManager
         if (!Enum.IsDefined(settings.Accent)) settings.Accent = AccentMode.Album;
         if (!Enum.IsDefined(settings.LyricsSource)) settings.LyricsSource = LyricsSource.Auto;
         if (!Enum.IsDefined(settings.VisualizerStyle)) settings.VisualizerStyle = VisualizerStyle.Bars;
+        if (!Enum.IsDefined(settings.UiLanguage)) settings.UiLanguage = UiLanguage.System;
+        if (!Enum.IsDefined(settings.MediaSource)) settings.MediaSource = MediaSource.Spotify;
+        if (!Enum.IsDefined(settings.HotkeyModifier)) settings.HotkeyModifier = HotkeyModifier.CtrlAlt;
+        if (!Enum.IsDefined(settings.IslandAnchor)) settings.IslandAnchor = IslandAnchor.Center;
+        settings.HorizontalOffset = Math.Clamp(settings.HorizontalOffset, -MaxHorizontalOffsetDip, MaxHorizontalOffsetDip);
         settings.LyricsFolder = settings.LyricsFolder?.Trim() ?? string.Empty;
         settings.SkippedUpdateVersion = settings.SkippedUpdateVersion?.Trim() ?? string.Empty;
         NormalizeTrackOffsets(settings);
